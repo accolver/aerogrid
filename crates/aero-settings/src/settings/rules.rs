@@ -20,6 +20,19 @@ pub(super) fn count(doc: &DocumentMut) -> usize {
 }
 
 const MAX_CACHED_ICONS: usize = 128;
+const MAX_RUNNING_APP_ROWS: usize = 4;
+
+fn running_apps_popup_id(ui: &egui::Ui, loading: bool, visible_rows: usize) -> egui::Id {
+    let salt = egui::Id::new(("running-apps", loading, visible_rows));
+    ui.make_persistent_id(salt).with("popup")
+}
+
+fn running_apps_menu_height(ctx: &egui::Context) -> f32 {
+    let spacing = &ctx.style().spacing;
+    let row_height = spacing.interact_size.y;
+    let rows = f32::from(u8::try_from(MAX_RUNNING_APP_ROWS).unwrap_or(4));
+    row_height * rows + spacing.item_spacing.y * (rows - 1.0)
+}
 
 #[derive(Default)]
 pub(super) struct Rules {
@@ -370,18 +383,38 @@ impl View<'_> {
     fn add(&mut self, ui: &mut egui::Ui, draft: &mut Draft) -> Option<bool> {
         ui.horizontal(|ui| {
             ui.label("Application");
-            let salt = egui::Id::new("running-apps");
-            let was_open = egui::ComboBox::is_open(ui.ctx(), ui.make_persistent_id(salt));
-            egui::ComboBox::from_id_salt("running-apps")
+            let loading = self
+                .refresh
+                .as_deref()
+                .is_some_and(running::Refresh::is_pending);
+            let visible_rows = if loading {
+                0
+            } else {
+                self.snapshot.apps.len().min(MAX_RUNNING_APP_ROWS)
+            };
+            let current_popup = running_apps_popup_id(ui, loading, visible_rows);
+            let mut was_open = ui.memory(|m| m.is_popup_open(current_popup));
+            if !was_open {
+                let other_open = (0..=MAX_RUNNING_APP_ROWS)
+                    .map(|rows| running_apps_popup_id(ui, false, rows))
+                    .chain(std::iter::once(running_apps_popup_id(ui, true, 0)))
+                    .any(|id| id != current_popup && ui.memory(|m| m.is_popup_open(id)));
+                if other_open {
+                    was_open = true;
+                    ui.memory_mut(|m| m.open_popup(current_popup));
+                }
+            }
+            egui::ComboBox::from_id_salt(("running-apps", loading, visible_rows))
                 .selected_text("Choose a running app…")
                 .width(240.0)
+                .height(running_apps_menu_height(ui.ctx()))
                 .truncate()
                 .show_ui(ui, |ui| {
                     if let Some(refresh) = &mut self.refresh {
                         if !was_open {
                             refresh.request();
-                        }
-                        if refresh.loading(ui) {
+                            ui.ctx().request_repaint();
+                        } else if refresh.loading(ui) {
                             return;
                         }
                     }
@@ -841,5 +874,101 @@ run = 'layout floating'
         assert_eq!(app_display_name(&apps, "antigravity"), "Antigravity");
         assert_eq!(app_display_name(&apps, "..."), "...");
         assert_eq!(app_display_name(&apps, ""), "");
+    }
+
+    #[test]
+    fn running_apps_dropdown_grows_up_to_four_rows_even_after_smaller_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut doc: DocumentMut = "config-version = 2\n".parse()?;
+        let make_apps = |count: usize| -> Vec<AppInfo> {
+            (1..=count)
+                .map(|i| AppInfo {
+                    id: format!("com.example.app{i}"),
+                    name: format!("App {i}"),
+                })
+                .collect()
+        };
+        let mut snapshot = Snapshot {
+            profile: aero_config::TargetProfile::MacOs,
+            path: Some(std::path::PathBuf::from("/tmp/test-aerogrid.toml")),
+            explicit: true,
+            native_tabs: false,
+            workspaces: vec!["1".into()],
+            monitors: Vec::new(),
+            apps: make_apps(2),
+            focus_app: None,
+            open_app_rules: false,
+        };
+        let mut rules = Rules {
+            adding: Some(Draft {
+                id: String::new(),
+                rule: Rule {
+                    floating: true,
+                    workspace: None,
+                },
+            }),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut render = |rules: &mut Rules, snapshot: &mut Snapshot, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = rules.ui(ui, &mut doc, snapshot, false);
+                });
+            })
+        };
+        let visible_rows = |out: &egui::FullOutput| -> usize {
+            out.shapes
+                .iter()
+                .filter(|clipped| match &clipped.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains("com.example.app") => {
+                        let rect = egui::Rect::from_min_size(t.pos, t.galley.rect.size());
+                        rect.min.y >= clipped.clip_rect.min.y - 0.5
+                            && rect.max.y <= clipped.clip_rect.max.y + 0.5
+                    }
+                    _ => false,
+                })
+                .count()
+        };
+
+        let initial = render(&mut rules, &mut snapshot, vec![]);
+        let pos = initial
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Choose a running app…" => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .ok_or("missing running-apps combo button")?;
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = render(
+            &mut rules,
+            &mut snapshot,
+            vec![egui::Event::PointerMoved(pos), click(true), click(false)],
+        );
+        let two_apps_out = render(&mut rules, &mut snapshot, vec![]);
+        assert_eq!(visible_rows(&two_apps_out), 2);
+
+        snapshot.apps = make_apps(6);
+        let _ = render(&mut rules, &mut snapshot, vec![]);
+        let six_apps_out = render(&mut rules, &mut snapshot, vec![]);
+        assert_eq!(visible_rows(&six_apps_out), 4);
+        Ok(())
     }
 }

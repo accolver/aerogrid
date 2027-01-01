@@ -108,6 +108,10 @@ impl Refresh {
         self.pending = None;
     }
 
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn loading(&self, ui: &mut eframe::egui::Ui) -> bool {
         if self.pending.is_some() {
             ui.weak("Refreshing apps…");
