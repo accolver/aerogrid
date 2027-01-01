@@ -376,7 +376,7 @@ fn settings_startup_and_pending_writes_are_mutually_exclusive() -> Result<(), Bo
 #[test]
 fn expired_write_releases_settings_but_keeps_one_worker_slot() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("config.toml");
+    let path = dir.path().canonicalize()?.join("config.toml");
     std::fs::write(&path, CONFIG)?;
     let (cfg, backend, coord) = fixture(&path);
     let mut brain = DaemonBrain::new(cfg, backend, coord, SubscriberHub::new(), SimInstant(0));
@@ -431,7 +431,7 @@ fn expired_write_releases_settings_but_keeps_one_worker_slot() -> Result<(), Box
 #[test]
 fn late_save_or_reload_does_not_reacquire_settings_admission() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("config.toml");
+    let path = dir.path().canonicalize()?.join("config.toml");
     for case in ["late save", "late reload", "newer request"] {
         std::fs::write(&path, CONFIG)?;
         let (mut brain, mut edit) = setup(&path)?;
