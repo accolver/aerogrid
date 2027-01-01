@@ -34,7 +34,7 @@ const menu = (product,current) => group(product).map(p =>
 
 rmSync('dist',{recursive:true,force:true})
 cpSync('public','dist',{recursive:true})
-write('site.js',read('public/site.js')+'\n'+read('demo.js'))
+write('site.js',read('public/site.js')+'\n'+read('demo.js')+'\n'+read('playground.js'))
 for (const font of ['source-serif-4','dm-sans','jetbrains-mono']) {
   const dir = `node_modules/@fontsource-variable/${font}`
   cpSync(`${dir}/files/${font}-latin-wght-normal.woff2`,`dist/${font}.woff2`)
@@ -85,8 +85,11 @@ for (const product of products) {
     search.push({title,product:product.name,url:page.url+'/',text:markdown})
     const other = products.find(p=>p.id!==product.id)
     const next = items[i+1]
-    const content = marked.parse(markdown.slice(markdown.indexOf('\n')+1))
+    let content = marked.parse(markdown.slice(markdown.indexOf('\n')+1))
       .replace(/<code>(Alt|Shift|Ctrl|Mod|Enter|Esc|Space|Tab|F10|F2|[A-Z0-9;,=+-])<\/code>/g,'<kbd>$1</kbd>')
+    if (product.id==='aerogrid' && page.data.topic==='workspaces') {
+      content = content.replace('</p>','</p>\n<aero-playground></aero-playground>')
+    }
     render(`${page.url}/`,`${title} · ${product.name}`,description,`
     <div class="docs"><aside><details><summary>${product.name}</summary>
     <div class="pop"><a href="/docs/${other.id}/overview/">${other.name}</a></div></details>
