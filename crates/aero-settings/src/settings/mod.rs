@@ -88,13 +88,13 @@ fn read_selection(dir: &Path) -> Result<Snapshot> {
     serde_json::from_slice(&request).map_err(|e| e.to_string())
 }
 
-fn activate_running_daemon() -> Result<bool> {
-    use aero_ipc::client::{IpcClient, IpcClientConfig, IpcClientError};
+fn daemon_config() -> Result<Option<aero_ipc::client::IpcClientConfig>> {
+    use aero_ipc::client::IpcClientConfig;
     #[cfg(unix)]
     let (endpoint, has_token) = {
         let path = io(aero_ipc::unix_sec::resolve_default_socket_path())?;
         if !path.exists() {
-            return Ok(false);
+            return Ok(None);
         }
         let token = path
             .parent()
@@ -117,6 +117,14 @@ fn activate_running_daemon() -> Result<bool> {
     cfg.require_session_token = has_token
         || std::env::var("AEROGRID_REQUIRE_SESSION_TOKEN")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    Ok(Some(cfg))
+}
+
+fn activate_running_daemon() -> Result<bool> {
+    use aero_ipc::client::{IpcClient, IpcClientError};
+    let Some(cfg) = daemon_config()? else {
+        return Ok(false);
+    };
     let request = aero_ipc::ClientRequest::new(
         vec!["internal-open-settings".into()],
         String::new(),
@@ -777,6 +785,7 @@ impl Settings {
         {
             if self.dirty() {
                 self.error = Some("AeroGrid closed. Review your changes before saving.".into());
+                self.rules.reset_apps();
                 self.session = None;
                 self.pending = None;
             } else {
@@ -805,6 +814,7 @@ impl Settings {
                         let focus_app = next.focus_app.clone();
                         let open_app_rules = next.open_app_rules;
                         let monitors = std::mem::take(&mut self.snapshot.monitors);
+                        self.rules.reset_apps();
                         self.snapshot = next;
                         self.snapshot.monitors = monitors;
                         if let Some(app_id) = focus_app {
@@ -1106,7 +1116,12 @@ impl Settings {
                     let query = self.search.clone();
                     self.render_preferences(ui, "Search", &query);
                 } else if self.page == "App rules" {
-                    if self.rules.ui(ui, &mut self.doc, &self.snapshot) {
+                    if self.rules.ui(
+                        ui,
+                        &mut self.doc,
+                        &mut self.snapshot,
+                        self.session.is_some(),
+                    ) {
                         self.navigate("Edit TOML");
                     }
                 } else if self.raw.is_some() {

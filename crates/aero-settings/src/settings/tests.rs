@@ -652,6 +652,84 @@ fn custom_rules_open_the_current_draft_on_every_profile() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "L5 macOS v0.3: requires a running AeroGrid daemon with a live Finder window"]
+fn live_running_app_picker() -> Result<()> {
+    use eframe::egui::{self, Event, PointerButton, Shape};
+    let dir = io(tempfile::tempdir())?;
+    let path = dir.path().join(".aerogrid.toml");
+    io(fs::write(&path, "config-version = 2\n"))?;
+    let mut snap = snapshot_for(path, TargetProfile::MacOs);
+    snap.open_app_rules = true;
+    let owner = io(fs::File::create(dir.path().join("owner")))?;
+    io(owner.lock())?;
+    let mut editor = Settings::open(snap, Some(dir.path().to_owned()))?;
+    let ctx = egui::Context::default();
+    super::design::install(&ctx);
+    let frame = |editor: &mut Settings, events| {
+        ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    editor
+                        .rules
+                        .ui(ui, &mut editor.doc, &mut editor.snapshot, true);
+                });
+            },
+        )
+        .shapes
+        .into_iter()
+        .filter_map(|s| match s.shape {
+            Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + egui::vec2(5., 5.))),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+    };
+    for label in ["Add app", "Choose a running app", "Choose a running app"] {
+        // Simulate a stale snapshot on both opens, not just the first one.
+        editor.snapshot.apps.clear();
+        let items = frame(&mut editor, vec![]);
+        let pos = items
+            .iter()
+            .find(|(t, _)| t.contains(label))
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .1;
+        frame(&mut editor, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                &mut editor,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::default(),
+                }],
+            );
+        }
+        if label == "Add app" {
+            continue;
+        }
+        let start = Instant::now();
+        loop {
+            let labels = frame(&mut editor, vec![]);
+            if labels.iter().any(|(t, _)| t.contains("com.apple.finder")) {
+                break;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(2),
+                "Finder missing"
+            );
+        }
+        ctx.memory_mut(egui::Memory::close_popup);
+    }
+    assert!(!editor.dirty());
+    Ok(())
+}
+
 #[test]
 fn focus_app_opens_app_rules_and_highlights_both_unconfigured_and_configured_apps() -> Result<()> {
     let dir = io(tempfile::tempdir())?;
@@ -674,7 +752,11 @@ fn focus_app_opens_app_rules_and_highlights_both_unconfigured_and_configured_app
         super::design::install(&ctx);
         let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
             eframe::egui::CentralPanel::default().show(ctx, |ui| {
-                assert!(!editor.rules.ui(ui, &mut editor.doc, &editor.snapshot));
+                assert!(
+                    !editor
+                        .rules
+                        .ui(ui, &mut editor.doc, &mut editor.snapshot, false)
+                );
             });
         });
         assert_eq!(editor.doc.to_string(), before);

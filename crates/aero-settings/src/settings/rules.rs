@@ -1,6 +1,7 @@
 //! Launch preferences for the settings page and the focused tray editor.
 mod config;
 mod custom;
+mod running;
 
 use aero_daemon::desktop::{
     AppIcon, AppInfo, MAX_APP_ICON_PNG_SIDE, resolve_app_icon, validate_png_dimensions,
@@ -23,6 +24,7 @@ const MAX_CACHED_ICONS: usize = 128;
 #[derive(Default)]
 pub(super) struct Rules {
     adding: Option<Draft>,
+    refresh: running::Refresh,
     highlighted: Option<String>,
     scroll_to_highlighted: bool,
     invalid_table: bool,
@@ -34,6 +36,7 @@ impl std::fmt::Debug for Rules {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Rules")
             .field("adding", &self.adding)
+            .field("refresh", &self.refresh)
             .field("highlighted", &self.highlighted)
             .field("scroll_to_highlighted", &self.scroll_to_highlighted)
             .field("invalid_table", &self.invalid_table)
@@ -137,6 +140,7 @@ struct View<'a> {
     doc: &'a DocumentMut,
     snapshot: &'a Snapshot,
     callbacks: config::Callbacks<'a>,
+    refresh: Option<&'a mut running::Refresh>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -363,14 +367,24 @@ impl View<'_> {
         });
     }
 
-    fn add(&self, ui: &mut egui::Ui, draft: &mut Draft) -> Option<bool> {
+    fn add(&mut self, ui: &mut egui::Ui, draft: &mut Draft) -> Option<bool> {
         ui.horizontal(|ui| {
             ui.label("Application");
+            let salt = egui::Id::new("running-apps");
+            let was_open = egui::ComboBox::is_open(ui.ctx(), ui.make_persistent_id(salt));
             egui::ComboBox::from_id_salt("running-apps")
                 .selected_text("Choose a running app…")
                 .width(240.0)
                 .truncate()
                 .show_ui(ui, |ui| {
+                    if let Some(refresh) = &mut self.refresh {
+                        if !was_open {
+                            refresh.request();
+                        }
+                        if refresh.loading(ui) {
+                            return;
+                        }
+                    }
                     if self.snapshot.apps.is_empty() {
                         ui.weak("No running apps");
                     }
@@ -503,7 +517,7 @@ impl View<'_> {
     }
 
     fn page(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         adding: &mut Option<Draft>,
         highlighted: Option<&str>,
@@ -646,15 +660,22 @@ fn remove_button(ui: &mut egui::Ui, id: &str) -> bool {
 }
 
 impl Rules {
+    pub(super) fn reset_apps(&mut self) {
+        self.refresh.invalidate();
+    }
+
     pub(super) fn ui(
         &mut self,
         ui: &mut egui::Ui,
         doc: &mut DocumentMut,
-        snapshot: &Snapshot,
+        snapshot: &mut Snapshot,
+        live: bool,
     ) -> bool {
-        let view = View {
+        self.refresh.poll(&mut snapshot.apps);
+        let mut view = View {
             doc,
             snapshot,
+            refresh: live.then_some(&mut self.refresh),
             callbacks: config::callbacks(doc),
         };
         let (edit, open_config) = ui
