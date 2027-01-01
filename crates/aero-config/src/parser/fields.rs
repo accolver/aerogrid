@@ -27,6 +27,7 @@ pub(super) struct FieldParseCtx<'a> {
     pub(super) sink: &'a mut DiagnosticSink,
     pub(super) profile: Option<TargetProfile>,
     pub(super) inherited_env: &'a BTreeMap<String, String>,
+    pub(super) allow_empty_string_clear: bool,
 }
 
 /// Partial `[gaps]` patch so `[os.*]` overlays only override specified gap edges.
@@ -1331,6 +1332,7 @@ fn parse_window_detected_callback(
         sink: &mut local_sink,
         profile: ctx.profile,
         inherited_env: ctx.inherited_env,
+        allow_empty_string_clear: ctx.allow_empty_string_clear,
     };
 
     let Some(table) = require_non_empty_table(node, backtrace, &mut local_ctx) else {

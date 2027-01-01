@@ -9167,6 +9167,7 @@ ctrl-alt-shift-0 = 'gaps inner +0'
             raw_toml: toml,
             active_path: None,
             content_hash: hash,
+            merge_defaults: false,
         };
 
         let watcher_res = brain.apply_background_config_reload(loaded.clone(), false);
@@ -9186,12 +9187,17 @@ ctrl-alt-shift-0 = 'gaps inner +0'
         // Read-only and shutdown states must still reject manual reloads.
         brain.read_only_daemon = true;
         assert_ne!(
-            brain.apply_background_config_reload(loaded.clone(), true).exit_code,
+            brain
+                .apply_background_config_reload(loaded.clone(), true)
+                .exit_code,
             0
         );
         brain.read_only_daemon = false;
         brain.shutdown_requested = true;
-        assert_ne!(brain.apply_background_config_reload(loaded, true).exit_code, 0);
+        assert_ne!(
+            brain.apply_background_config_reload(loaded, true).exit_code,
+            0
+        );
     }
 
     #[test]
@@ -9271,8 +9277,7 @@ ctrl-alt-shift-0 = 'gaps inner +0'
                 handle: PlatformWindowHandle,
                 op: NativeWindowStateOp,
             ) {
-                self.inner
-                    .set_native_window_state_async(token, handle, op);
+                self.inner.set_native_window_state_async(token, handle, op);
             }
             fn activate_settings_window(&self, pid: u32, handle: Option<PlatformWindowHandle>) {
                 if let Ok(mut guard) = self.activations.lock() {

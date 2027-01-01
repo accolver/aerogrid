@@ -26,7 +26,7 @@ pub use brain::{
 };
 pub use config_discovery::{
     ConfigDiscovery, LoadedConfigSource, discover_config_file, discover_config_file_from_env,
-    discover_config_file_windows, load_config_source_blocking,
+    discover_config_file_windows, load_config_source_blocking, should_merge_defaults_for_disk_path,
 };
 pub use coordinator::{PlanCoordinator, PlanCoordinatorConfig};
 pub use echo::{

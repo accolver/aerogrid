@@ -24,7 +24,7 @@ pub(super) struct Shortcuts {
     group: &'static str,
     mapping: Option<mapping::Mapping>,
     editor: Option<Editor>,
-    snapshot: Option<(String, String, TargetProfile, Model)>,
+    snapshot: Option<(String, String, TargetProfile, bool, Model)>,
 }
 
 fn title(text: &str) -> String {
@@ -46,23 +46,34 @@ fn scope_profile(scope: &[&str], host: TargetProfile) -> TargetProfile {
     }
 }
 
+#[cfg(test)]
 pub(super) fn workspace_shortcut(doc: &DocumentMut, scope: &[&str], workspace: &str) -> String {
+    workspace_shortcut_with_defaults(doc, scope, workspace, false)
+}
+
+pub(super) fn workspace_shortcut_with_defaults(
+    doc: &DocumentMut,
+    scope: &[&str],
+    workspace: &str,
+    merge_defaults: bool,
+) -> String {
     // The workspace page asks once per row. Reuse the same synthesis for all rows.
-    type Index = (String, String, BTreeMap<String, String>);
+    type Index = (String, String, bool, BTreeMap<String, String>);
     thread_local! {
         static INDEX: RefCell<Option<Index>> = const { RefCell::new(None) };
     }
     let source = doc.to_string();
     let layer = scope.join(".");
     INDEX.with_borrow_mut(|cache| {
-        if let Some((previous, path, map)) = cache
+        if let Some((previous, path, merged, map)) = cache
             && previous == &source
             && path == &layer
+            && *merged == merge_defaults
         {
             return map.get(workspace).cloned().unwrap_or_default();
         }
         let profile = scope_profile(scope, TargetProfile::MacOs);
-        let model = Model::load(doc, scope, profile);
+        let model = Model::load_with_defaults(doc, scope, profile, merge_defaults);
         let mut map = BTreeMap::new();
         for row in model.rows("main") {
             if let Some(id) = row.action().strip_prefix("workspace ") {
@@ -71,7 +82,7 @@ pub(super) fn workspace_shortcut(doc: &DocumentMut, scope: &[&str], workspace: &
             }
         }
         let result = map.get(workspace).cloned().unwrap_or_default();
-        *cache = Some((source, layer, map));
+        *cache = Some((source, layer, merge_defaults, map));
         result
     })
 }
@@ -100,20 +111,25 @@ impl Shortcuts {
         doc: &mut DocumentMut,
         scope: &[&str],
         profile: TargetProfile,
+        merge_defaults: bool,
     ) {
         ui.spacing_mut().item_spacing.y = 4.0;
         let source = doc.to_string();
         let layer = scope.join(".");
-        if self
-            .snapshot
-            .as_ref()
-            .is_none_or(|(s, l, p, _)| s != &source || l != &layer || *p != profile)
-        {
+        if self.snapshot.as_ref().is_none_or(|(s, l, p, m, _)| {
+            s != &source || l != &layer || *p != profile || *m != merge_defaults
+        }) {
             self.editor = None;
             self.mapping = self.mapping.take().map(|_| mapping::Mapping::default());
-            self.snapshot = Some((source, layer, profile, Model::load(doc, scope, profile)));
+            self.snapshot = Some((
+                source,
+                layer,
+                profile,
+                merge_defaults,
+                Model::load_with_defaults(doc, scope, profile, merge_defaults),
+            ));
         }
-        let Some((_, _, _, model)) = &self.snapshot else {
+        let Some((_, _, _, _, model)) = &self.snapshot else {
             return;
         };
         if let Some(mapping) = &mut self.mapping {

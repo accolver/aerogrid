@@ -37,6 +37,9 @@ pub(super) struct RawUnbindEntry {
 pub(super) struct RawModeLayer {
     pub(super) clear_bindings: bool,
     pub(super) unbind_list: Vec<RawUnbindEntry>,
+    /// Keys explicitly set to `""` (exact empty string) in merged-defaults mode to clear
+    /// inherited default bindings without triggering `[os.*]` unmatched-unbind warnings.
+    pub(super) clear_list: Vec<RawUnbindEntry>,
     pub(super) has_empty_binding_table: bool,
     pub(super) empty_binding_span: Option<SourceSpan>,
     pub(super) empty_binding_backtrace: String,
@@ -50,6 +53,26 @@ pub(super) struct RawModesLayer {
     pub(super) modes_span: Option<SourceSpan>,
     pub(super) modes_backtrace: String,
     pub(super) modes: BTreeMap<String, RawModeLayer>,
+}
+
+impl RawModesLayer {
+    /// Clears all source spans so embedded `DEFAULT_CONFIG_TOML` line numbers never leak into
+    /// user config diagnostics when a user's `[key-mapping]` collides with inherited defaults.
+    pub(super) fn strip_spans(&mut self) {
+        self.modes_span = None;
+        for mode in self.modes.values_mut() {
+            mode.empty_binding_span = None;
+            for entry in &mut mode.bindings {
+                entry.span = None;
+            }
+            for entry in &mut mode.unbind_list {
+                entry.span = None;
+            }
+            for entry in &mut mode.clear_list {
+                entry.span = None;
+            }
+        }
+    }
 }
 
 /// Parses a `[mode]` table at either top-level (`is_overlay = false`) or inside `[os.*]` (`is_overlay = true`).
@@ -171,6 +194,14 @@ fn parse_mode_bindings(
     }
     for (raw_key, key_span, val) in table.entries() {
         let bt = join_path(backtrace, raw_key);
+        if ctx.allow_empty_string_clear && val.as_str().is_some_and(str::is_empty) {
+            out.clear_list.push(RawUnbindEntry {
+                raw_notation: raw_key.to_owned(),
+                span: ctx.lines.span_for_range(key_span),
+                backtrace: bt,
+            });
+            continue;
+        }
         let (commands, commands_description) =
             parse_shell_of_commands_with_description(val, &bt, ctx)
                 .unwrap_or_else(|| (Shell::Empty, String::new()));
@@ -268,19 +299,31 @@ pub(super) fn resolve_base_modes(
     modes
 }
 
-/// Executes the exact 5-step sequential overlay merge (`TDD.md §4.3`) for one overlay layer.
+/// Executes the exact 5-step sequential overlay merge (`TDD.md §4.3`) for one layer
+/// (`is_overlay = true` for `[os.*]` overlays, `false` for `user_base` over embedded defaults).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_overlay_modes_step(
     active_modes: &mut BTreeMap<String, ActiveModeState>,
     overlay_modes: Option<&RawModesLayer>,
     key_mapping: &mut KeyMappingConfig,
     key_mapping_patch: Option<&crate::parser::fields::KeyMappingPatch>,
+    is_overlay: bool,
     profile: TargetProfile,
     emit_profile_warnings: bool,
     sink: &mut DiagnosticSink,
 ) {
-    let (verbatim_matched, verbatim_notations) = overlay_modes.map_or_else(
-        || (BTreeMap::new(), BTreeMap::new()),
-        |layer| apply_steps_1_and_2(active_modes, layer, profile, emit_profile_warnings, sink),
+    let (verbatim_matched, verbatim_notations, clear_verbatim_matched) = overlay_modes.map_or_else(
+        || (BTreeMap::new(), BTreeMap::new(), BTreeMap::new()),
+        |layer| {
+            apply_steps_1_and_2(
+                active_modes,
+                layer,
+                is_overlay,
+                profile,
+                emit_profile_warnings,
+                sink,
+            )
+        },
     );
 
     // Step 3: Merge overlay [key-mapping] and re-resolve surviving inherited bindings.
@@ -297,6 +340,7 @@ pub(super) fn apply_overlay_modes_step(
             key_mapping,
             &verbatim_matched,
             &verbatim_notations,
+            &clear_verbatim_matched,
             keymap_changed,
             profile,
             emit_profile_warnings,
@@ -305,28 +349,35 @@ pub(super) fn apply_overlay_modes_step(
     }
 }
 
+type VerbatimMatches = (
+    BTreeMap<String, BTreeSet<usize>>,
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeMap<String, BTreeSet<usize>>,
+);
+
 fn apply_steps_1_and_2(
     active_modes: &mut BTreeMap<String, ActiveModeState>,
     layer: &RawModesLayer,
+    is_overlay: bool,
     profile: TargetProfile,
     emit_profile_warnings: bool,
     sink: &mut DiagnosticSink,
-) -> (
-    BTreeMap<String, BTreeSet<usize>>,
-    BTreeMap<String, BTreeSet<String>>,
-) {
+) -> VerbatimMatches {
     let mut verbatim_matched: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut verbatim_notations: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut clear_verbatim_matched: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
 
     for (mode_name, ov_mode) in &layer.modes {
         let state = active_modes.entry(mode_name.clone()).or_default();
         if ov_mode.clear_bindings {
             state.entries.clear();
         }
-        if emit_profile_warnings
+        if is_overlay
+            && emit_profile_warnings
             && ov_mode.has_empty_binding_table
             && !ov_mode.clear_bindings
             && ov_mode.unbind_list.is_empty()
+            && ov_mode.clear_list.is_empty()
         {
             sink.warn(
                 &ov_mode.empty_binding_backtrace,
@@ -355,9 +406,26 @@ fn apply_steps_1_and_2(
                     .insert(unbind.raw_notation.clone());
             }
         }
+        // Verbatim pass for `key = ""` clears before any [key-mapping] change in this layer.
+        let mut clear_matched_indices = BTreeSet::new();
+        for (idx, clear) in ov_mode.clear_list.iter().enumerate() {
+            let mut removed_any = false;
+            state.entries.retain(|_, entry| {
+                if entry.raw_notation == clear.raw_notation {
+                    removed_any = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if removed_any {
+                clear_matched_indices.insert(idx);
+            }
+        }
         verbatim_matched.insert(mode_name.clone(), matched_indices);
+        clear_verbatim_matched.insert(mode_name.clone(), clear_matched_indices);
     }
-    (verbatim_matched, verbatim_notations)
+    (verbatim_matched, verbatim_notations, clear_verbatim_matched)
 }
 
 fn reresolve_surviving_bindings(
@@ -399,6 +467,7 @@ fn apply_steps_4_and_5(
     key_mapping: &KeyMappingConfig,
     verbatim_matched: &BTreeMap<String, BTreeSet<usize>>,
     verbatim_notations: &BTreeMap<String, BTreeSet<String>>,
+    clear_verbatim_matched: &BTreeMap<String, BTreeSet<usize>>,
     keymap_changed: bool,
     profile: TargetProfile,
     emit_profile_warnings: bool,
@@ -408,6 +477,7 @@ fn apply_steps_4_and_5(
         let state = active_modes.entry(mode_name.clone()).or_default();
         let already_matched = verbatim_matched.get(mode_name);
         let verbatim_set = verbatim_notations.get(mode_name);
+        let clear_already_matched = clear_verbatim_matched.get(mode_name);
         let mut step4_unbound_ids: BTreeSet<String> = BTreeSet::new();
 
         // Only resolve Step-2 verbatim unbinds into key-ID collision checks when [key-mapping]
@@ -445,6 +515,28 @@ fn apply_steps_4_and_5(
         }
 
         let mut seen_in_layer: BTreeSet<String> = BTreeSet::new();
+        // Always resolve `key = ""` clears post-keymap so invalid keys error and same-layer
+        // clear+bind collisions error even when `[key-mapping]` also changed in this layer.
+        // Skip removing a second entry when Step 2 already matched this clear verbatim.
+        for (idx, clear) in ov_mode.clear_list.iter().enumerate() {
+            match resolve_native_key_id(key_mapping, profile, &clear.raw_notation) {
+                Ok(key_id) => {
+                    if !seen_in_layer.insert(key_id.clone()) {
+                        sink.error(
+                            &clear.backtrace,
+                            clear.span,
+                            Some(profile),
+                            format!("'{key_id}' Binding redeclaration"),
+                        );
+                    }
+                    if !clear_already_matched.is_some_and(|set| set.contains(&idx)) {
+                        state.entries.remove(&key_id);
+                    }
+                }
+                Err(msg) => sink.error(&clear.backtrace, clear.span, Some(profile), msg),
+            }
+        }
+
         for entry in &ov_mode.bindings {
             match resolve_native_key_id(key_mapping, profile, &entry.raw_notation) {
                 Ok(key_id) => {

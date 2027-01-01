@@ -303,3 +303,124 @@ fn service_rename_retains_array_and_comments_and_add_is_scoped()
     );
     Ok(())
 }
+
+#[test]
+fn minimal_aerogrid_toml_shortcuts_show_defaults_and_delete_writes_empty_clear()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut doc: DocumentMut =
+        "[app-launch.\"com.mitchellh.ghostty\"]\nworkspace = \"C\"\n".parse()?;
+    let model = Model::load_with_defaults(&doc, &[], TargetProfile::MacOs, true);
+    assert!(
+        model
+            .rows("main")
+            .iter()
+            .any(|r| r.key == "alt-shift-slash" && r.action() == "layout floating tiling")
+    );
+    assert!(
+        model
+            .rows("main")
+            .iter()
+            .any(|r| r.key == "ctrl-alt-shift-h" && r.action() == "join-with left")
+    );
+
+    // Deleting a default shortcut writes `alt-shift-slash = ""` so it stays unbound on reload.
+    model.edit_bindings(&mut doc, "main", |edited| {
+        edited["mode"]["main"]["binding"]
+            .as_table_like_mut()
+            .ok_or("missing binding table")?
+            .remove("alt-shift-slash");
+        Ok(())
+    })?;
+    assert_eq!(
+        doc["mode"]["main"]["binding"]["alt-shift-slash"].as_str(),
+        Some("")
+    );
+
+    let reparsed = parse_config_str(
+        &doc.to_string(),
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            merge_defaults: true,
+            ..ParseOptions::default()
+        },
+    );
+    assert!(reparsed.errors.is_empty(), "{:?}", reparsed.errors);
+    assert!(
+        !reparsed.active_config().modes["main"]
+            .bindings
+            .contains_key("alt-shift-slash"),
+        "deleted default shortcut must stay cleared after reload"
+    );
+    assert!(
+        reparsed.active_config().modes["main"]
+            .bindings
+            .contains_key("alt-ctrl-shift-h"),
+        "other default shortcuts must remain active"
+    );
+    Ok(())
+}
+
+#[test]
+fn dvorak_delete_default_writes_empty_clear_and_workspace_shortcuts_reflect_user_overrides()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Deleting `alt-equal` under Dvorak must still recognize it as a default and write `""`.
+    let mut dvorak_doc: DocumentMut = "[key-mapping]\npreset = 'dvorak'\n".parse()?;
+    let model = Model::load_with_defaults(&dvorak_doc, &[], TargetProfile::MacOs, true);
+    model.edit_bindings(&mut dvorak_doc, "main", |edited| {
+        edited["mode"]["main"]["binding"]
+            .as_table_like_mut()
+            .ok_or("missing binding table")?
+            .remove("alt-equal");
+        Ok(())
+    })?;
+    assert_eq!(
+        dvorak_doc["mode"]["main"]["binding"]["alt-equal"].as_str(),
+        Some("")
+    );
+    let reparsed = parse_config_str(
+        &dvorak_doc.to_string(),
+        &ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            merge_defaults: true,
+            ..ParseOptions::default()
+        },
+    );
+    assert!(reparsed.errors.is_empty(), "{:?}", reparsed.errors);
+    assert!(
+        !reparsed.active_config().modes["main"]
+            .bindings
+            .values()
+            .any(|b| b.description_with_key_notation == "alt-equal"),
+        "deleted Dvorak default binding must stay cleared on reload"
+    );
+
+    // Workspaces & App Rules shortcut lookups must respect custom bindings, root clears, and
+    // scoped `[os.macos]` clears when `merge_defaults = true`.
+    let doc: DocumentMut = "\
+[mode.main.binding]
+alt-9 = 'workspace 10'
+alt-1 = ''
+
+[os.macos.mode.main.binding]
+alt-2 = ''
+"
+    .parse()?;
+    let active_view = super::super::shared::active_with_defaults(&doc, TargetProfile::MacOs, true);
+    assert_eq!(
+        super::workspace_shortcut_with_defaults(&active_view, &[], "10", true),
+        "Alt+9"
+    );
+    assert_eq!(
+        super::workspace_shortcut_with_defaults(&active_view, &[], "1", true),
+        ""
+    );
+    assert_eq!(
+        super::workspace_shortcut_with_defaults(&doc, &["os", "macos"], "2", true),
+        ""
+    );
+    assert_eq!(
+        super::workspace_shortcut_with_defaults(&doc, &["os", "macos"], "3", true),
+        "Alt+3"
+    );
+    Ok(())
+}

@@ -66,9 +66,77 @@ fn layer_mut<'a>(doc: &'a mut DocumentMut, path: &[&str]) -> Option<&'a mut Item
 
 /// A disposable view for ordinary controls. Keep the original OS tree available
 /// to readers, but never copy the whole projected root back to disk.
+#[cfg(test)]
 pub(super) fn active(doc: &DocumentMut, profile: TargetProfile) -> DocumentMut {
+    active_with_defaults(doc, profile, false)
+}
+
+/// Projects `doc` for `profile`, optionally seeding from embedded `DEFAULT_CONFIG_TOML`
+/// when `merge_defaults` is enabled so Preferences, Workspaces, and Automation display true
+/// effective values on minimal `.aerogrid.toml` files without clobbering defaults on commit.
+pub(super) fn active_with_defaults(
+    doc: &DocumentMut,
+    profile: TargetProfile,
+    merge_defaults: bool,
+) -> DocumentMut {
+    let mut view = if merge_defaults {
+        let default_doc = aero_config::DEFAULT_CONFIG_TOML
+            .parse::<DocumentMut>()
+            .unwrap_or_default();
+        let mut base = project_os_layers(&default_doc, profile);
+        base.remove("os");
+        base.remove("mode");
+        overlay_table_into(&mut base, doc.as_table(), false);
+        if let Some(mode) = doc.get("mode") {
+            base.insert("mode", mode.clone());
+        }
+        if let Some(os) = doc.get("os") {
+            base.insert("os", os.clone());
+        }
+        base
+    } else {
+        doc.clone()
+    };
+    apply_os_layers_into(&mut view, doc, profile);
+    view
+}
+
+fn project_os_layers(doc: &DocumentMut, profile: TargetProfile) -> DocumentMut {
     let mut view = doc.clone();
-    let Some(os) = doc.get("os") else { return view };
+    apply_os_layers_into(&mut view, doc, profile);
+    view
+}
+
+fn overlay_table_into(view: &mut DocumentMut, table: &dyn TableLike, is_os_layer: bool) {
+    for (key, item) in table.iter() {
+        if is_os_layer {
+            match key {
+                "x11" | "wayland" | "gnome" | "kde" | "mode" | "key-mapping" | "app-launch"
+                | "on-window-detected" | "config-version" | "hide-strategy" | "hotkey-backend"
+                | "mask-key-vk" | "modal-overlay" | "os" => continue,
+                _ => {}
+            }
+        } else if matches!(key, "os" | "app-launch" | "mode") {
+            continue;
+        }
+        match key {
+            "gaps" | "exec" | "workspace-labels" | "workspace-default-monitor" => {
+                let mut leaves = Vec::new();
+                changes(None, Some(item), &mut vec![key], &mut leaves);
+                for edit in leaves {
+                    apply(view.as_item_mut(), &edit.path, edit.value, true);
+                }
+            }
+            // Assignments, arrays and scalar options replace their parent.
+            _ => {
+                view.insert(key, item.clone());
+            }
+        }
+    }
+}
+
+fn apply_os_layers_into(view: &mut DocumentMut, doc: &DocumentMut, profile: TargetProfile) {
+    let Some(os) = doc.get("os") else { return };
     for &(path, leaf) in LAYERS {
         let applies = match path {
             ["linux"] => profile.is_linux(),
@@ -87,26 +155,8 @@ pub(super) fn active(doc: &DocumentMut, profile: TargetProfile) -> DocumentMut {
         else {
             continue;
         };
-        for (key, item) in layer.iter() {
-            match key {
-                "x11" | "wayland" | "gnome" | "kde" | "mode" | "key-mapping" | "app-launch"
-                | "on-window-detected" | "config-version" | "hide-strategy" | "hotkey-backend"
-                | "mask-key-vk" | "modal-overlay" | "os" => {}
-                "gaps" | "exec" | "workspace-labels" | "workspace-default-monitor" => {
-                    let mut leaves = Vec::new();
-                    changes(None, Some(item), &mut vec![key], &mut leaves);
-                    for edit in leaves {
-                        apply(view.as_item_mut(), &edit.path, edit.value, true);
-                    }
-                }
-                // Assignments, arrays and scalar options replace their parent.
-                _ => {
-                    view.insert(key, item.clone());
-                }
-            }
-        }
+        overlay_table_into(view, layer, true);
     }
-    view
 }
 
 /// Diff the editing view, not the stored root: a scoped reset may have no
@@ -310,9 +360,11 @@ fn binding(
             mode.remove("unbind");
         }
     }
+    // Treat exact `""` (merged-defaults clear) as removing any stale overlay override.
+    let effective_value = value.filter(|item| item.as_str() != Some(""));
     // A wildcard must keep suppressing unrelated inherited shortcuts. Rebind
     // only the edited chord after the clear, including grab-and-swallow `[]`.
-    if clear && value.is_some() && !mode.contains_key("binding") {
+    if clear && effective_value.is_some() && !mode.contains_key("binding") {
         mode.insert(
             "binding",
             Item::Value(Value::InlineTable(InlineTable::new())),
@@ -331,7 +383,7 @@ fn binding(
         local.remove(&alias);
     }
     if clear || local.contains_key(key) {
-        replace(local, key, value);
+        replace(local, key, effective_value);
     }
     if count != 0 && local.is_empty() {
         mode.remove("binding");

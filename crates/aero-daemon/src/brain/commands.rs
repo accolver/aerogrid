@@ -1697,6 +1697,7 @@ impl DaemonBrain {
                 raw_toml,
                 active_path: None,
                 content_hash,
+                merge_defaults: false,
             }
         };
         self.apply_reloaded_config_toml(loaded, dry_run, warnings_as_errors)
@@ -1718,6 +1719,7 @@ impl DaemonBrain {
             active_profile: self.profile,
             inherited_env: std::env::vars().collect(),
             running_experimental_native_tabs: Some(self.config.experimental_native_tabs),
+            merge_defaults: loaded.merge_defaults,
         };
         let parsed = parse_config_str(&loaded.raw_toml, &opts);
         let format_lines = |items: &[aero_config::ConfigDiagnostic]| {

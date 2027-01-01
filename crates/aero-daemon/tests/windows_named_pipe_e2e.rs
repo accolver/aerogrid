@@ -51,8 +51,7 @@ impl RunningTestDaemon {
 
         let opts = ParseOptions {
             active_profile: TargetProfile::Windows,
-            inherited_env: std::collections::BTreeMap::new(),
-            running_experimental_native_tabs: None,
+            ..ParseOptions::default()
         };
         let synthesized = default_config(&opts).active_config().clone();
 

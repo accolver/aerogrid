@@ -224,6 +224,7 @@ fn reload_rejects_platform_specific_rules_before_writer_admission() -> Result<()
             content_hash: *blake3::hash(raw_toml.as_bytes()).as_bytes(),
             raw_toml,
             active_path: Some(path.into()),
+            merge_defaults: false,
         };
         let reply = brain.apply_background_config_reload(loaded, true);
         assert_eq!(reply.exit_code, 0, "{rules}: {reply:?}");

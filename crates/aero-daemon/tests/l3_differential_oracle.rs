@@ -418,8 +418,7 @@ fn run_single_scenario(scenario: &OracleScenario) -> OracleScenarioOutput {
         toml_src,
         &ParseOptions {
             active_profile: TargetProfile::MacOs,
-            inherited_env: BTreeMap::new(),
-            running_experimental_native_tabs: None,
+            ..ParseOptions::default()
         },
     );
     let config_errors = parsed.errors.len();

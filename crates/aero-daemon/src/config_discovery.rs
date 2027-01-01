@@ -51,6 +51,20 @@ pub struct LoadedConfigSource {
     pub active_path: Option<PathBuf>,
     /// BLAKE3 digest of `raw_toml` used to detect saves that raced with watcher registration.
     pub content_hash: [u8; 32],
+    /// Whether `raw_toml` should layer on top of embedded `DEFAULT_CONFIG_TOML` (`true` for
+    /// native `.aerogrid.toml` / `aerogrid.toml`, `false` for embedded default or legacy
+    /// `.aerospace.toml` / symlinks targeting one). Computed off-Brain to avoid Brain-thread I/O.
+    pub merge_defaults: bool,
+}
+
+/// Returns `true` when the on-disk config path should merge on top of embedded
+/// `DEFAULT_CONFIG_TOML`. Resolves symlinks via `fs::canonicalize` so a symlink like
+/// `~/.aerogrid.toml -> ~/dotfiles/aerospace.toml` stays legacy-standalone, matching
+/// `Document::is_legacy()`.
+#[must_use]
+pub fn should_merge_defaults_for_disk_path(path: Option<&Path>) -> bool {
+    let canonical = path.and_then(|p| fs::canonicalize(p).ok());
+    aero_config::should_merge_defaults_for_paths(path, canonical.as_deref())
 }
 
 /// Runs configuration discovery and reads the resolved TOML file (or embedded default) off-Brain.
@@ -63,6 +77,7 @@ pub fn load_config_source_blocking(explicit: Option<&Path>) -> Result<LoadedConf
                 raw_toml,
                 active_path: None,
                 content_hash,
+                merge_defaults: false,
             })
         }
         ConfigDiscovery::Ambiguous(candidates) => {
@@ -73,10 +88,12 @@ pub fn load_config_source_blocking(explicit: Option<&Path>) -> Result<LoadedConf
             let raw_toml = fs::read_to_string(&abs)
                 .map_err(|err| format!("Failed to read config file '{}': {err}", abs.display()))?;
             let content_hash = *blake3::hash(raw_toml.as_bytes()).as_bytes();
+            let merge_defaults = should_merge_defaults_for_disk_path(Some(&abs));
             Ok(LoadedConfigSource {
                 raw_toml,
                 active_path: Some(abs),
                 content_hash,
+                merge_defaults,
             })
         }
     }

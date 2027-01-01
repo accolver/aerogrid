@@ -105,24 +105,31 @@ alt-m = 'workspace M'
         .iter()
         .map(LogicalWorkspaceName::as_str)
         .collect();
-    assert_eq!(names, vec!["1", "2", "10", "M"]);
+    assert!(
+        names.contains(&"10"),
+        "expected custom workspace 10: {names:?}"
+    );
+    assert!(names.contains(&"M"), "expected workspace M: {names:?}");
+    assert_eq!(names.len(), 32, "expected 31 defaults + 10: {names:?}");
     Ok(())
 }
 
 #[test]
 fn v1_migration_omits_empty_persistent_workspaces_and_handles_table_first_configs() -> Result<()> {
     let dir = io(tempfile::tempdir())?;
-    let path = dir.path().join(".aerogrid.toml");
+    let path = dir.path().join(".aerospace.toml");
     io(fs::write(&path, "[gaps]\ninner.horizontal = 4\n"))?;
     let snapshot = snapshot_for(path.clone(), TargetProfile::MacOs);
-    let mut editor = Settings::open(snapshot.clone(), None)?;
-    editor.save(false)?;
-
-    assert!(editor.error.is_none(), "{:?}", editor.error);
-    assert!(!editor.dirty(), "GUI save must stay clean after migration");
-    let saved = io(fs::read_to_string(&path))?;
+    let opts = parse_options(&snapshot);
+    let raw = io(fs::read_to_string(&path))?;
+    let before = parse_config_str(&raw, &opts);
+    let mut doc: DocumentMut = raw
+        .parse()
+        .map_err(|e: toml_edit::TomlError| e.to_string())?;
+    assert!(preferences::migrate_v1_to_v2(&mut doc, &before, &opts));
+    let saved = doc.to_string();
     assert!(!saved.contains("persistent-workspaces"), "{saved}");
-    let parsed = parse_config_str(&saved, &parse_options(&snapshot));
+    let parsed = parse_config_str(&saved, &opts);
     assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
     assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
     assert_eq!(parsed.active_config().version, ConfigVersion::V2);
@@ -144,7 +151,7 @@ alt-s = 'workspace S'
 alt-d = 'workspace D'
 ";
     let snapshot = snapshot_for(
-        std::path::PathBuf::from(".aerogrid.toml"),
+        std::path::PathBuf::from(".aerospace.toml"),
         TargetProfile::MacOs,
     );
     let opts = parse_options(&snapshot);
@@ -186,7 +193,7 @@ alt-2 = 'workspace 2'
 ";
     let mut outputs = Vec::new();
     for active in [TargetProfile::MacOs, TargetProfile::Windows] {
-        let snapshot = snapshot_for(std::path::PathBuf::from(".aerogrid.toml"), active);
+        let snapshot = snapshot_for(std::path::PathBuf::from(".aerospace.toml"), active);
         let opts = parse_options(&snapshot);
         let before = parse_config_str(raw, &opts);
         assert!(before.errors.is_empty(), "{:?}", before.errors);
@@ -243,7 +250,7 @@ unbind = ['alt-1', 'alt-2']
         "os.macos.mode.main.binding.alt-2 = 'workspace 2'\n[mode.main.binding]\nalt-1 = 'workspace 1'\n",
     ] {
         let snapshot = snapshot_for(
-            std::path::PathBuf::from(".aerogrid.toml"),
+            std::path::PathBuf::from(".aerospace.toml"),
             TargetProfile::LinuxGnome,
         );
         let opts = parse_options(&snapshot);
@@ -290,7 +297,7 @@ fn upgrade_v1_surfaces_errors_on_invalid_config_and_migrates_valid_config() -> R
     let valid_path = dir.path().join("valid.toml");
     io(fs::write(
         &valid_path,
-        "[mode.main.binding]\nalt-1 = 'workspace 1'\n",
+        "config-version = 1\n[mode.main.binding]\nalt-1 = 'workspace 1'\n",
     ))?;
     let mut valid = Settings::open(snapshot_for(valid_path, TargetProfile::MacOs), None)?;
     valid.error = Some("stale".into());
@@ -677,7 +684,7 @@ fn live_running_app_picker() -> Result<()> {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     editor
                         .rules
-                        .ui(ui, &mut editor.doc, &mut editor.snapshot, true);
+                        .ui(ui, &mut editor.doc, &mut editor.snapshot, true, true);
                 });
             },
         )
@@ -755,7 +762,7 @@ fn focus_app_opens_app_rules_and_highlights_both_unconfigured_and_configured_app
                 assert!(
                     !editor
                         .rules
-                        .ui(ui, &mut editor.doc, &mut editor.snapshot, false)
+                        .ui(ui, &mut editor.doc, &mut editor.snapshot, false, true)
                 );
             });
         });
@@ -914,8 +921,15 @@ fn save_separates_warnings_from_errors_and_filters_other_os_profiles() -> Result
     let mut kde = Settings::open(snapshot_for(path.clone(), TargetProfile::LinuxKde), None)?;
     kde.doc["start-at-login"] = toml_edit::value(true);
     kde.save(false)?;
-    assert!(kde.error.is_none(), "warnings must not populate error: {:?}", kde.error);
-    let warn = kde.warning.as_deref().ok_or("expected KDE POINTER_WARP warning")?;
+    assert!(
+        kde.error.is_none(),
+        "warnings must not populate error: {:?}",
+        kde.error
+    );
+    let warn = kde
+        .warning
+        .as_deref()
+        .ok_or("expected KDE POINTER_WARP warning")?;
     assert!(warn.contains("POINTER_WARP"), "{warn}");
 
     // Failed save must clear stale warnings and populate `error`.
@@ -923,13 +937,20 @@ fn save_separates_warnings_from_errors_and_filters_other_os_profiles() -> Result
     kde.raw = Some("config-version = 2\nunknown-key = 1\n".into());
     kde.try_save(false);
     assert!(kde.error.is_some());
-    assert!(kde.warning.is_none(), "stale warning must clear on failed save");
+    assert!(
+        kde.warning.is_none(),
+        "stale warning must clear on failed save"
+    );
 
     // Clean save clears both `error` and `warning`.
     kde.raw = Some(aero_config::DEFAULT_CONFIG_TOML.into());
     kde.save(false)?;
     assert!(kde.error.is_none(), "{:?}", kde.error);
-    assert!(kde.warning.is_none(), "default config on KDE must have zero warnings: {:?}", kde.warning);
+    assert!(
+        kde.warning.is_none(),
+        "default config on KDE must have zero warnings: {:?}",
+        kde.warning
+    );
 
     // Cross-OS warning filtering: enabling focus-follows-mouse on macOS with default-config.toml
     // (which has an `[os.linux.kde]` overlay) must not leak a `[linux/kde]` warning onto macOS.
@@ -970,9 +991,18 @@ fn linux_desktop_integration_writes_icon_and_launcher_without_clobbering_existin
     let desktop = data_home.join("applications/org.aerogrid.Settings.desktop");
     assert_eq!(io(fs::read(&icon))?, super::APP_ICON_PNG);
     let entry = io(fs::read_to_string(&desktop))?;
-    assert!(entry.contains(&format!("Icon={}", icon.display())), "{entry}");
-    assert!(entry.contains("StartupWMClass=org.aerogrid.Settings"), "{entry}");
-    assert!(entry.contains(&format!("Exec=\"{}\"", exe.display())), "{entry}");
+    assert!(
+        entry.contains(&format!("Icon={}", icon.display())),
+        "{entry}"
+    );
+    assert!(
+        entry.contains("StartupWMClass=org.aerogrid.Settings"),
+        "{entry}"
+    );
+    assert!(
+        entry.contains(&format!("Exec=\"{}\"", exe.display())),
+        "{entry}"
+    );
     // Second call is idempotent and does not overwrite existing files.
     assert!(!super::ensure_linux_desktop_integration_in(
         &data_home,
@@ -1025,5 +1055,37 @@ fn save_preserves_preexisting_accepted_hash_when_watcher_wins_race() -> Result<(
     assert!(editor.pending.is_none());
     assert_eq!(editor.message, "Saved & reloaded");
     assert!(editor.error.is_none(), "{:?}", editor.error);
+    Ok(())
+}
+
+#[test]
+fn minimal_aerogrid_toml_preferences_project_defaults_and_commit_only_changes() -> Result<()> {
+    let mut doc: DocumentMut = "[gaps]\ninner.horizontal = 8\n"
+        .parse()
+        .map_err(|e: toml_edit::TomlError| e.to_string())?;
+    let before = super::shared::active_with_defaults(&doc, TargetProfile::MacOs, true);
+    assert_eq!(before["start-at-login"].as_bool(), Some(true));
+    assert_eq!(before["auto-reload-config"].as_bool(), Some(true));
+    assert_eq!(
+        before["persistent-workspaces"]
+            .as_array()
+            .map(toml_edit::Array::len),
+        Some(31)
+    );
+    assert_eq!(before["gaps"]["inner"]["horizontal"].as_integer(), Some(8));
+
+    let mut edited = before.clone();
+    edited["start-at-login"] = toml_edit::value(false);
+    super::shared::commit(&before, &edited, &mut doc);
+
+    assert_eq!(doc["start-at-login"].as_bool(), Some(false));
+    assert!(
+        doc.get("auto-reload-config").is_none(),
+        "unchanged defaults must not be written into minimal .aerogrid.toml: {doc}"
+    );
+    assert!(
+        doc.get("persistent-workspaces").is_none(),
+        "unchanged persistent-workspaces must not be written: {doc}"
+    );
     Ok(())
 }

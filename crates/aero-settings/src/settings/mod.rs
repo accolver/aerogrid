@@ -356,11 +356,12 @@ fn parse_options(snapshot: &Snapshot) -> ParseOptions {
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .collect(),
         running_experimental_native_tabs: Some(snapshot.native_tabs),
+        merge_defaults: aero_daemon::should_merge_defaults_for_disk_path(snapshot.path.as_deref()),
     }
 }
 
-fn validate(raw: &str, snapshot: &Snapshot) -> Result<aero_config::ParseConfigResult> {
-    let parsed = parse_config_str(raw, &parse_options(snapshot));
+fn validate_with_options(raw: &str, opts: &ParseOptions) -> Result<aero_config::ParseConfigResult> {
+    let parsed = parse_config_str(raw, opts);
     if parsed.errors.is_empty() {
         Ok(parsed)
     } else {
@@ -371,6 +372,10 @@ fn validate(raw: &str, snapshot: &Snapshot) -> Result<aero_config::ParseConfigRe
             .collect::<Vec<_>>()
             .join("\n"))
     }
+}
+
+fn validate(raw: &str, snapshot: &Snapshot) -> Result<aero_config::ParseConfigResult> {
+    validate_with_options(raw, &parse_options(snapshot))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -674,8 +679,14 @@ impl Settings {
     fn save(&mut self, copy: bool) -> Result<()> {
         let mut text = self.text();
         let mut doc = text.parse::<DocumentMut>().map_err(|e| e.to_string())?;
-        let mut parsed = validate(&text, &self.snapshot)?;
         let legacy = self.source.is_legacy();
+        // When creating a brand-new native `~/.aerogrid.toml` (`active_path.is_none()`),
+        // validate against destination merged-defaults semantics from the start.
+        let mut opts = parse_options(&self.snapshot);
+        if self.source.original.active_path.is_none() {
+            opts.merge_defaults = true;
+        }
+        let mut parsed = validate_with_options(&text, &opts)?;
         // Even ordinary controls can introduce AeroGrid-specific syntax, e.g.
         // a shortcut under os.linux. Never edit a shared legacy file in place.
         if legacy && !copy {
@@ -683,10 +694,15 @@ impl Settings {
             return Ok(());
         }
         if parsed.active_config().version == aero_config::ConfigVersion::V1
-            && preferences::migrate_v1_to_v2(&mut doc, &parsed, &parse_options(&self.snapshot))
+            && preferences::migrate_v1_to_v2(&mut doc, &parsed, &opts)
         {
             text = doc.to_string();
-            parsed = validate(&text, &self.snapshot)?;
+            parsed = validate_with_options(&text, &opts)?;
+        }
+        if legacy && copy {
+            let mut dest_opts = opts;
+            dest_opts.merge_defaults = true;
+            parsed = validate_with_options(&text, &dest_opts)?;
         }
         let path = if legacy && copy {
             self.source.copy_to_native(&text)?
@@ -866,12 +882,7 @@ impl Settings {
         }
     }
 
-    fn status_banner(
-        ui: &mut egui::Ui,
-        slot: &mut Option<String>,
-        id: &str,
-        color: egui::Color32,
-    ) {
+    fn status_banner(ui: &mut egui::Ui, slot: &mut Option<String>, id: &str, color: egui::Color32) {
         let Some(text) = slot.as_deref() else {
             return;
         };
@@ -1064,7 +1075,8 @@ impl Settings {
         let profile = self.snapshot.profile;
         // Display what the current desktop actually uses. Copy only
         // explicit edits back so navigation never flattens overrides.
-        let before = shared::active(&self.doc, profile);
+        let before =
+            shared::active_with_defaults(&self.doc, profile, self.source.original.merge_defaults);
         let mut edited = before.clone();
         self.preferences.ui(
             ui,
@@ -1074,6 +1086,7 @@ impl Settings {
             query,
             profile,
             &self.snapshot.monitors,
+            self.source.original.merge_defaults,
         );
         if before.to_string() != edited.to_string() {
             shared::commit(&before, &edited, &mut self.doc);
@@ -1121,6 +1134,7 @@ impl Settings {
                         &mut self.doc,
                         &mut self.snapshot,
                         self.session.is_some(),
+                        self.source.original.merge_defaults,
                     ) {
                         self.navigate("Edit TOML");
                     }
@@ -1148,7 +1162,13 @@ impl Settings {
                     }
                 } else if self.page == "Shortcuts" {
                     let before = self.doc.clone();
-                    self.shortcuts.ui(ui, &mut self.doc, &[], profile);
+                    self.shortcuts.ui(
+                        ui,
+                        &mut self.doc,
+                        &[],
+                        profile,
+                        self.source.original.merge_defaults,
+                    );
                     if before.to_string() != self.doc.to_string() {
                         shared::reconcile(&before, &mut self.doc);
                     }

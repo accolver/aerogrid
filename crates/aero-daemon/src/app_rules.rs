@@ -129,6 +129,7 @@ pub fn save_inline(
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .collect(),
         running_experimental_native_tabs: Some(native_tabs),
+        merge_defaults: source.original.merge_defaults,
     };
     let raw = &source.original.raw_toml;
     let before = validate(raw, &options)?;

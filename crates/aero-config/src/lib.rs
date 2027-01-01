@@ -20,7 +20,8 @@ pub use schema::{
     ParseConfigResult, ParseOptions, PerMonitorValue, SourceSpan, SynthesizedConfig, TargetOs,
     TargetProfile, WindowDetectedCallback, WindowDetectedMatcher, WindowsConfig,
     WindowsHideStrategy, WindowsHotkeyBackend, compile_case_insensitive_regex,
-    resolve_monitor_description, simple_app_launch_shell,
+    is_legacy_aerospace_config_path, resolve_monitor_description, should_merge_defaults_for_paths,
+    simple_app_launch_shell,
 };
 
 /// Embedded `AeroGrid` `default-config.toml` (`config-version = 2`).
@@ -44,6 +45,7 @@ mod tests {
             active_profile: TargetProfile::MacOs,
             inherited_env,
             running_experimental_native_tabs: None,
+            merge_defaults: false,
         }
     }
 
@@ -1481,5 +1483,232 @@ run = 'layout floating'
         // Preceding catch-all callback with check-further-callbacks = false acts as a barrier.
         assert_eq!(cfg.effective_app_launch_rule("com.blocked.App"), None);
         assert_eq!(cfg.effective_app_launch_rule("com.unknown.App"), None);
+    }
+
+    #[test]
+    fn default_config_includes_floating_toggle_and_join_with_main_bindings() {
+        use aero_cli_args::{DirectionArg, LayoutDescription};
+
+        let config = default_config(&mac_opts());
+        assert!(config.errors.is_empty(), "{:?}", config.errors);
+        for profile in TargetProfile::ALL {
+            let main = &config.profiles[&profile].modes["main"];
+            assert_eq!(
+                main.bindings["alt-shift-slash"].commands,
+                Shell::Cmd(CmdArgs::Layout {
+                    toggle_between: vec![LayoutDescription::Floating, LayoutDescription::Tiling],
+                    window_id: None,
+                    workspace: None,
+                    root: false,
+                    fail_if_noop: false,
+                    for_next_detected_window: false,
+                }),
+                "{profile:?} alt-shift-slash"
+            );
+            for (key, direction) in [
+                ("alt-ctrl-shift-h", DirectionArg::Left),
+                ("alt-ctrl-shift-j", DirectionArg::Down),
+                ("alt-ctrl-shift-k", DirectionArg::Up),
+                ("alt-ctrl-shift-l", DirectionArg::Right),
+            ] {
+                assert_eq!(
+                    main.bindings[key].commands,
+                    Shell::Cmd(CmdArgs::JoinWith {
+                        direction,
+                        window_id: None,
+                    }),
+                    "{profile:?} {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_defaults_inherits_defaults_overrides_and_clears_with_empty_string() {
+        let mut opts = mac_opts();
+        opts.merge_defaults = true;
+
+        // Minimal native aerogrid.toml with only [app-launch] inherits v2 + all defaults cleanly.
+        let minimal = parse_config_str(
+            r#"
+[app-launch."com.mitchellh.ghostty"]
+workspace = "C"
+"#,
+            &opts,
+        );
+        assert!(minimal.errors.is_empty(), "errors: {:?}", minimal.errors);
+        assert!(
+            minimal.warnings.is_empty(),
+            "warnings: {:?}",
+            minimal.warnings
+        );
+        let mac = minimal.active_config();
+        assert_eq!(mac.version, ConfigVersion::V2);
+        assert_eq!(mac.persistent_workspaces.len(), 31);
+        assert!(mac.modes["main"].bindings.contains_key("alt-shift-slash"));
+        assert!(mac.modes["main"].bindings.contains_key("alt-ctrl-shift-h"));
+        assert!(mac.modes["service"].bindings.contains_key("f"));
+        assert_eq!(
+            mac.exec.resolved_env.get("PATH").map(String::as_str),
+            Some("/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin")
+        );
+        assert!(
+            !minimal.profiles[&TargetProfile::Windows].modes["main"]
+                .bindings
+                .contains_key("alt-tab")
+        );
+        assert_eq!(
+            minimal.profiles[&TargetProfile::LinuxKde]
+                .on_focused_monitor_changed
+                .flatten()
+                .len(),
+            0
+        );
+
+        // Override, clear with exact "", and preserve [] / " " / [""] as Shell::Empty.
+        let customized = parse_config_str(
+            r#"
+[mode.main.binding]
+alt-shift-slash = 'fullscreen'
+alt-ctrl-shift-h = ''
+alt-tab = ""
+cmd-h = []
+cmd-j = " "
+cmd-k = [""]
+"#,
+            &opts,
+        );
+        assert!(
+            customized.errors.is_empty(),
+            "errors: {:?}",
+            customized.errors
+        );
+        assert!(
+            customized.warnings.is_empty(),
+            "warnings: {:?}",
+            customized.warnings
+        );
+        let main = &customized.active_config().modes["main"];
+        assert!(matches!(
+            main.bindings["alt-shift-slash"].commands,
+            Shell::Cmd(CmdArgs::Fullscreen { .. })
+        ));
+        assert!(!main.bindings.contains_key("alt-ctrl-shift-h"));
+        assert!(!main.bindings.contains_key("alt-tab"));
+        assert!(main.bindings.contains_key("alt-ctrl-shift-j"));
+        assert_eq!(main.bindings["cmd-h"].commands, Shell::Empty);
+        assert_eq!(main.bindings["cmd-j"].commands, Shell::Empty);
+        assert_eq!(main.bindings["cmd-k"].commands, Shell::Empty);
+    }
+
+    #[test]
+    fn merge_defaults_edge_cases_v1_empty_table_invalid_clear_and_redeclaration() {
+        let mut opts = mac_opts();
+        opts.merge_defaults = true;
+
+        // Explicit config-version = 1 must NOT fail on inherited default persistent-workspaces.
+        let v1 = parse_config_str("config-version = 1\n", &opts);
+        assert!(v1.errors.is_empty(), "errors: {:?}", v1.errors);
+        assert_eq!(v1.active_config().version, ConfigVersion::V1);
+        assert!(
+            v1.warnings
+                .iter()
+                .any(|w| w.message.contains("config-version = 1"))
+        );
+
+        // Top-level mode.main.binding = {} leaves defaults intact without an [os.*] warning.
+        let empty_tbl = parse_config_str("[mode.main]\nbinding = {}\n", &opts);
+        assert!(empty_tbl.errors.is_empty(), "{:?}", empty_tbl.errors);
+        assert!(empty_tbl.warnings.is_empty(), "{:?}", empty_tbl.warnings);
+        assert!(
+            empty_tbl.active_config().modes["main"]
+                .bindings
+                .contains_key("alt-shift-slash")
+        );
+
+        // Invalid key syntax on "" clear errors.
+        let bad_key = parse_config_str("[mode.main.binding]\nbogus-key = ''\n", &opts);
+        assert_ne!(
+            bad_key.errors.len(),
+            0,
+            "expected invalid key error for bogus-key = ''"
+        );
+
+        // Same-layer clear + bind collision via modifier-aliases errors even when keymap changed.
+        let collision = parse_config_str(
+            r#"
+[key-mapping.modifier-aliases]
+mod = 'alt'
+
+[mode.main.binding]
+alt-h = ""
+mod-h = 'focus up'
+"#,
+            &opts,
+        );
+        assert!(
+            collision
+                .errors
+                .iter()
+                .any(|e| e.message.contains("Binding redeclaration")),
+            "expected redeclaration error, got: {:?}",
+            collision.errors
+        );
+
+        // Dvorak preset re-resolves surviving defaults without leaking default spans on collision.
+        let dvorak = parse_config_str("[key-mapping]\npreset = 'dvorak'\n", &opts);
+        assert!(dvorak.errors.is_empty(), "{:?}", dvorak.errors);
+        assert!(
+            dvorak.active_config().modes["main"]
+                .bindings
+                .contains_key("alt-shift-z")
+        );
+
+        // Clearing `alt-q = ""` while remapping `q = 'w'` must remove only `alt-q` (workspace Q),
+        // never double-removing `alt-w` (workspace W).
+        let remap_clear = parse_config_str(
+            r#"
+[key-mapping.key-notation-to-key-code]
+q = 'w'
+
+[mode.main.binding]
+alt-q = ""
+alt-shift-q = ""
+"#,
+            &opts,
+        );
+        assert!(remap_clear.errors.is_empty(), "{:?}", remap_clear.errors);
+        let main = &remap_clear.active_config().modes["main"];
+        assert!(
+            main.bindings.contains_key("alt-w"),
+            "alt-w (workspace W) must survive when alt-q is cleared with q = 'w'"
+        );
+    }
+
+    #[test]
+    fn should_merge_defaults_for_paths_distinguishes_native_and_legacy_configs() {
+        use std::path::Path;
+
+        assert!(!should_merge_defaults_for_paths(None, None));
+        assert!(!should_merge_defaults_for_paths(
+            Some(Path::new("/home/u/.aerospace.toml")),
+            None
+        ));
+        assert!(!should_merge_defaults_for_paths(
+            Some(Path::new("/home/u/.config/aerospace/aerospace.toml")),
+            None
+        ));
+        assert!(!should_merge_defaults_for_paths(
+            Some(Path::new("/home/u/.aerogrid.toml")),
+            Some(Path::new("/home/u/dotfiles/aerospace.toml"))
+        ));
+        assert!(should_merge_defaults_for_paths(
+            Some(Path::new("/home/u/.aerogrid.toml")),
+            Some(Path::new("/home/u/.aerogrid.toml"))
+        ));
+        assert!(should_merge_defaults_for_paths(
+            Some(Path::new("/home/u/.config/aerogrid/aerogrid.toml")),
+            None
+        ));
     }
 }

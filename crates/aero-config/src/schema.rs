@@ -677,6 +677,10 @@ pub struct ParseOptions {
     pub active_profile: TargetProfile,
     pub inherited_env: BTreeMap<String, String>,
     pub running_experimental_native_tabs: Option<bool>,
+    /// When `true` (native `.aerogrid.toml` / `aerogrid.toml`), layer the parsed document on top
+    /// of embedded `DEFAULT_CONFIG_TOML` and treat exact `key = ""` in `[mode.<m>.binding]` as
+    /// clearing an inherited default binding (`TDD.md §1.3, §4.1, §4.3`).
+    pub merge_defaults: bool,
 }
 
 impl Default for ParseOptions {
@@ -685,8 +689,37 @@ impl Default for ParseOptions {
             active_profile: TargetProfile::MacOs,
             inherited_env: BTreeMap::new(),
             running_experimental_native_tabs: None,
+            merge_defaults: false,
         }
     }
+}
+
+/// Returns `true` when `path`'s filename is a legacy `AeroSpace` config (`.aerospace.toml` or
+/// `aerospace.toml`), which remains strictly standalone for upstream parity.
+#[must_use]
+pub fn is_legacy_aerospace_config_path(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case(".aerospace.toml")
+                || name.eq_ignore_ascii_case("aerospace.toml")
+        })
+}
+
+/// Returns `true` when a discovered config file should merge on top of embedded
+/// `DEFAULT_CONFIG_TOML`. Returns `false` when no file is on disk (`None`, already standalone
+/// default) or when either the logical path or its canonical symlink target is a legacy
+/// `.aerospace.toml` / `aerospace.toml` file.
+#[must_use]
+pub fn should_merge_defaults_for_paths(
+    path: Option<&std::path::Path>,
+    canonical_target: Option<&std::path::Path>,
+) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    !is_legacy_aerospace_config_path(path)
+        && !canonical_target.is_some_and(is_legacy_aerospace_config_path)
 }
 
 /// Full 5-profile validation output (`TDD.md §4.3–§4.4`).

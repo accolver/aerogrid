@@ -1240,12 +1240,16 @@ fn load_startup_config(
     profile: aero_config::TargetProfile,
 ) -> Result<LoadedStartupConfig, String> {
     use aero_config::{ParseOptions, default_config, parse_config_str};
-    use aero_daemon::{ConfigDiscovery, brain::InlineRuleProfiles, discover_config_file_from_env};
+    use aero_daemon::{
+        ConfigDiscovery, brain::InlineRuleProfiles, discover_config_file_from_env,
+        should_merge_defaults_for_disk_path,
+    };
 
-    let opts = ParseOptions {
+    let mut opts = ParseOptions {
         active_profile: profile,
         inherited_env: std::env::vars().collect(),
         running_experimental_native_tabs: None,
+        merge_defaults: false,
     };
 
     let path = match discover_config_file_from_env(config_path) {
@@ -1274,6 +1278,7 @@ fn load_startup_config(
             return Err(msg);
         }
     };
+    opts.merge_defaults = should_merge_defaults_for_disk_path(Some(&path));
     let res = parse_config_str(&raw, &opts);
     if !res.allow_reload_config() {
         let mut lines = Vec::with_capacity(res.errors.len());

@@ -211,6 +211,7 @@ impl L4Harness {
                 active_profile: profile,
                 inherited_env: BTreeMap::new(),
                 running_experimental_native_tabs: None,
+                merge_defaults: false,
             },
         );
         assert!(
@@ -363,6 +364,7 @@ fn default_screen_reload_reorder_and_pin_precedence() {
                 content_hash: *blake3::hash(raw_toml.as_bytes()).as_bytes(),
                 raw_toml,
                 active_path: None,
+                merge_defaults: false,
             }),
             h.clock.advance_ms(1),
         );
@@ -430,6 +432,7 @@ fn per_monitor_gaps_reload_hidden_workspace_with_dynamic_inner_spacing() {
             content_hash: *blake3::hash(raw_toml.as_bytes()).as_bytes(),
             raw_toml,
             active_path: None,
+            merge_defaults: false,
         }),
         h.clock.advance_ms(1),
     );
@@ -9418,6 +9421,7 @@ async fn live_daemon_handle_serves_real_uds_ipc_end_to_end() {
             active_profile: profile,
             inherited_env: BTreeMap::new(),
             running_experimental_native_tabs: None,
+            merge_defaults: false,
         },
     );
     let hub = SubscriberHub::new();
@@ -10323,6 +10327,7 @@ async fn runtime_reload_config_dynamically_starts_and_stops_auto_reload_watcher(
             active_profile: profile,
             inherited_env: BTreeMap::new(),
             running_experimental_native_tabs: None,
+            merge_defaults: false,
         },
     );
     let backend = Arc::new(HeadlessMockBackend::new(profile.default_capabilities()));
@@ -10544,6 +10549,7 @@ async fn read_only_daemon_never_starts_watcher_and_symlink_retarget_recreates_wa
             active_profile: profile,
             inherited_env: BTreeMap::new(),
             running_experimental_native_tabs: None,
+            merge_defaults: false,
         },
     );
     let ro_backend = Arc::new(HeadlessMockBackend::new(profile.default_capabilities()));
@@ -10619,6 +10625,7 @@ async fn read_only_daemon_never_starts_watcher_and_symlink_retarget_recreates_wa
             active_profile: profile,
             inherited_env: BTreeMap::new(),
             running_experimental_native_tabs: None,
+            merge_defaults: false,
         },
     );
     let backend = Arc::new(HeadlessMockBackend::new(profile.default_capabilities()));
@@ -10913,6 +10920,7 @@ fn docking_brain_with_park(
             active_profile: TargetProfile::MacOs,
             inherited_env: BTreeMap::new(),
             running_experimental_native_tabs: None,
+            merge_defaults: false,
         },
     )
     .active_config()
@@ -11407,6 +11415,7 @@ fn brain_with_macos_engine_aligns_zoom_wal_corner_park_handle_remap_and_desktop_
             active_profile: TargetProfile::MacOs,
             inherited_env: BTreeMap::new(),
             running_experimental_native_tabs: Some(true),
+            merge_defaults: false,
         },
     )
     .active_config()
@@ -13459,6 +13468,7 @@ run = 'move-node-to-workspace 2'
             active_profile: TargetProfile::MacOs,
             inherited_env: BTreeMap::new(),
             running_experimental_native_tabs: None,
+            merge_defaults: false,
         },
     );
     assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
@@ -14162,6 +14172,7 @@ alt-1 = 'workspace 1'
             active_profile: TargetProfile::MacOs,
             inherited_env: BTreeMap::new(),
             running_experimental_native_tabs: None,
+            merge_defaults: false,
         },
     );
     assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
@@ -14456,6 +14467,7 @@ persistent-workspaces = ['1', '2']
             active_profile: TargetProfile::MacOs,
             inherited_env: BTreeMap::new(),
             running_experimental_native_tabs: None,
+            merge_defaults: false,
         },
     );
     assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
@@ -14741,6 +14753,7 @@ persistent-workspaces = ['1', '2', '3']
             active_profile: TargetProfile::MacOs,
             inherited_env: BTreeMap::new(),
             running_experimental_native_tabs: None,
+            merge_defaults: false,
         },
     );
     assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
@@ -16953,6 +16966,7 @@ fn mac_press_same_mode_reload_never_reinterprets_old_ordinal() {
             content_hash: *blake3::hash(raw_toml.as_bytes()).as_bytes(),
             raw_toml,
             active_path: None,
+            merge_defaults: false,
         }),
         h.clock.advance_ms(1),
     );
@@ -17989,6 +18003,7 @@ fn launch_preferences_reload_cannot_turn_existing_or_unknown_processes_into_laun
             content_hash: *blake3::hash(raw_toml.as_bytes()).as_bytes(),
             raw_toml,
             active_path: None,
+            merge_defaults: false,
         }),
         h.clock.advance_ms(1),
     );
@@ -18313,6 +18328,7 @@ workspace = 'M'
             content_hash: *blake3::hash(reloaded_toml.as_bytes()).as_bytes(),
             raw_toml: reloaded_toml,
             active_path: None,
+            merge_defaults: false,
         }),
         h.clock.advance_ms(5),
     );
@@ -18443,7 +18459,7 @@ fn new_window_placement_root_always_inserts_at_workspace_root() {
 #[test]
 fn hotkeys_suspended_unregisters_ignores_rebinds_and_restores_enabled_or_disabled() {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-    let cfg_path = dir.path().join("aerogrid.toml");
+    let cfg_path = dir.path().join("aerospace.toml");
     let toml = r#"
 config-version = 2
 
@@ -18465,6 +18481,7 @@ f = ['layout floating tiling', 'mode main']
             active_profile: TargetProfile::MacOs,
             inherited_env: BTreeMap::new(),
             running_experimental_native_tabs: None,
+            merge_defaults: false,
         },
     );
     assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
@@ -18617,6 +18634,7 @@ floating = true
             active_profile: TargetProfile::MacOs,
             inherited_env: BTreeMap::new(),
             running_experimental_native_tabs: None,
+            merge_defaults: false,
         },
     );
     assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
@@ -18739,6 +18757,7 @@ fn settings_snapshot_populates_monitors_excluding_virtual_fallback_and_focus_app
             active_profile: TargetProfile::MacOs,
             inherited_env: BTreeMap::new(),
             running_experimental_native_tabs: None,
+            merge_defaults: false,
         },
     );
     assert!(parsed.errors.is_empty());
@@ -18869,6 +18888,7 @@ run = 'move-node-to-workspace 5'
             active_profile: TargetProfile::MacOs,
             inherited_env: BTreeMap::new(),
             running_experimental_native_tabs: None,
+            merge_defaults: false,
         },
     );
     assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);

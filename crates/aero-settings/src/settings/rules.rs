@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use toml_edit::DocumentMut;
 
-use super::{Snapshot, design, shortcuts::workspace_shortcut};
+use super::{Snapshot, design, shortcuts::workspace_shortcut_with_defaults};
 pub(super) use config::callback_workspaces;
 use config::{Rule, active_scope, effective, ids, label, write};
 
@@ -152,6 +152,7 @@ struct Draft {
 struct View<'a> {
     doc: &'a DocumentMut,
     snapshot: &'a Snapshot,
+    merge_defaults: bool,
     callbacks: config::Callbacks<'a>,
     refresh: Option<&'a mut running::Refresh>,
 }
@@ -173,8 +174,12 @@ impl Picker {
             .iter()
             .map(|id| {
                 let mut text = label(view.doc, view.snapshot.profile, id);
-                let shortcut =
-                    workspace_shortcut(view.doc, active_scope(view.snapshot.profile), id);
+                let shortcut = workspace_shortcut_with_defaults(
+                    view.doc,
+                    active_scope(view.snapshot.profile),
+                    id,
+                    view.merge_defaults,
+                );
                 if !shortcut.is_empty() {
                     text.push_str("    ");
                     text.push_str(&shortcut);
@@ -703,11 +708,13 @@ impl Rules {
         doc: &mut DocumentMut,
         snapshot: &mut Snapshot,
         live: bool,
+        merge_defaults: bool,
     ) -> bool {
         self.refresh.poll(&mut snapshot.apps);
         let mut view = View {
             doc,
             snapshot,
+            merge_defaults,
             refresh: live.then_some(&mut self.refresh),
             callbacks: config::callbacks(doc),
         };
@@ -922,7 +929,7 @@ run = 'layout floating'
             };
             ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let _ = rules.ui(ui, &mut doc, snapshot, false);
+                    let _ = rules.ui(ui, &mut doc, snapshot, false, false);
                 });
             })
         };

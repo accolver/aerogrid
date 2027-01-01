@@ -7,7 +7,7 @@ use aero_daemon::desktop::MonitorSnap;
 use eframe::egui;
 use toml_edit::{Array, DocumentMut, Item, Value};
 
-use super::super::{rules::callback_workspaces, shortcuts::workspace_shortcut};
+use super::super::{rules::callback_workspaces, shortcuts::workspace_shortcut_with_defaults};
 use super::{
     Field, Preferences, TargetProfile, description, design, effective, get, help, layers, path,
     put, remove,
@@ -483,6 +483,7 @@ impl Preferences {
         scope: &[&str],
         live: &[String],
         monitors: &[MonitorSnap],
+        merge_defaults: bool,
     ) {
         self.label_header(ui);
         let filter = self.filter.trim().to_lowercase();
@@ -535,7 +536,8 @@ impl Preferences {
                         if !ui.is_rect_visible(input) && !ui.memory(|m| m.has_focus(edit_id)) {
                             continue;
                         }
-                        let shortcut = workspace_shortcut(doc, scope, id);
+                        let shortcut =
+                            workspace_shortcut_with_defaults(doc, scope, id, merge_defaults);
                         let shortcut = if shortcut.is_empty() {
                             "Unbound"
                         } else {

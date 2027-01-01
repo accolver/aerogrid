@@ -166,6 +166,21 @@ struct RawLayerPatch {
     windows_override: Option<WindowsConfig>,
 }
 
+impl RawLayerPatch {
+    /// Strips spans and user-only declaration trackers from embedded `DEFAULT_CONFIG_TOML` layers
+    /// so default-config line numbers and `persistent-workspaces` declarations never leak into
+    /// user config diagnostics (`TDD.md §4.1`).
+    fn sanitize_for_default_layer(&mut self) {
+        if let Some((_, _, ref mut span)) = self.persistent_workspaces {
+            *span = None;
+        }
+        self.persistent_workspaces_declared = None;
+        if let Some(ref mut modes) = self.modes {
+            modes.strip_spans();
+        }
+    }
+}
+
 /// Parsed `[os.*]` overlay tree.
 #[derive(Debug, Clone, Default)]
 struct ParsedOverlays {
@@ -179,6 +194,23 @@ struct ParsedOverlays {
 }
 
 impl ParsedOverlays {
+    fn sanitize_for_default_layer(&mut self) {
+        for layer in [
+            &mut self.macos,
+            &mut self.linux,
+            &mut self.linux_x11,
+            &mut self.linux_wayland,
+            &mut self.linux_gnome,
+            &mut self.linux_kde,
+            &mut self.windows,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            layer.sanitize_for_default_layer();
+        }
+    }
+
     fn has_explicit_overlay_for(&self, profile: TargetProfile) -> bool {
         let has_direct =
             |opt: &Option<RawLayerPatch>| opt.as_ref().is_some_and(|p| p.has_direct_keys);
@@ -271,7 +303,7 @@ pub fn parse_config_str(raw_toml: &str, opts: &ParseOptions) -> ParseConfigResul
     };
 
     let root = TomlTableRef::Table(doc.as_table());
-    let config_version = parse_root_config_version(root, &lines, &mut sink);
+    let config_version = parse_root_config_version(root, opts.merge_defaults, &lines, &mut sink);
 
     let mut overlays = ParsedOverlays::default();
     let base_patch = parse_layer_table(
@@ -284,6 +316,8 @@ pub fn parse_config_str(raw_toml: &str, opts: &ParseOptions) -> ParseConfigResul
         &mut sink,
         Some(&mut overlays),
     );
+
+    let default_layers = opts.merge_defaults.then(|| parse_default_layers(opts));
 
     if config_version == ConfigVersion::V1 {
         sink.warn(
@@ -301,6 +335,7 @@ pub fn parse_config_str(raw_toml: &str, opts: &ParseOptions) -> ParseConfigResul
         let cfg = synthesize_profile(
             profile,
             config_version,
+            default_layers.as_ref(),
             &base_patch,
             &overlays.layers_for(profile),
             opts,
@@ -323,16 +358,53 @@ pub fn parse_config_str(raw_toml: &str, opts: &ParseOptions) -> ParseConfigResul
 /// Parses the embedded upstream-compatible `default-config.toml` (`v2`).
 #[must_use]
 pub fn default_config(opts: &ParseOptions) -> ParseConfigResult {
-    parse_config_str(crate::DEFAULT_CONFIG_TOML, opts)
+    let opts = ParseOptions {
+        merge_defaults: false,
+        ..opts.clone()
+    };
+    parse_config_str(crate::DEFAULT_CONFIG_TOML, &opts)
+}
+
+fn parse_default_layers(opts: &ParseOptions) -> (RawLayerPatch, ParsedOverlays) {
+    let default_opts = ParseOptions {
+        merge_defaults: false,
+        ..opts.clone()
+    };
+    let lines = LineIndex::new(crate::DEFAULT_CONFIG_TOML);
+    let mut sink = DiagnosticSink::default();
+    let mut overlays = ParsedOverlays::default();
+    let mut base = if let Ok(doc) = ImDocument::parse(crate::DEFAULT_CONFIG_TOML) {
+        let root = TomlTableRef::Table(doc.as_table());
+        parse_layer_table(
+            root,
+            "",
+            LayerKind::Base,
+            None,
+            &lines,
+            &default_opts,
+            &mut sink,
+            Some(&mut overlays),
+        )
+    } else {
+        RawLayerPatch::default()
+    };
+    base.sanitize_for_default_layer();
+    overlays.sanitize_for_default_layer();
+    (base, overlays)
 }
 
 fn parse_root_config_version(
     root: TomlTableRef<'_>,
+    merge_defaults: bool,
     lines: &LineIndex<'_>,
     sink: &mut DiagnosticSink,
 ) -> ConfigVersion {
     let Some((_span, node)) = root.get("config-version") else {
-        return ConfigVersion::V1;
+        return if merge_defaults {
+            ConfigVersion::V2
+        } else {
+            ConfigVersion::V1
+        };
     };
     let Some(raw) = node.as_i64() else {
         sink.error(
@@ -404,6 +476,7 @@ fn parse_layer_table(
             sink,
             profile: profile_hint,
             inherited_env: &opts.inherited_env,
+            allow_empty_string_clear: opts.merge_defaults,
         };
         patch.has_direct_keys = true;
         if kind == LayerKind::LinuxKde && key == "modal-overlay" {
@@ -730,11 +803,76 @@ impl ProfileBuildTracker {
     }
 }
 
-/// Synthesizes one [`TargetProfile`] by sequentially layering `base -> overlays...` and running
+/// Layers optional embedded defaults + user `base` onto `cfg`, `tracker`, and `key_mapping`,
+/// returning the initial active mode table before user `[os.*]` overlays.
+#[allow(clippy::too_many_arguments)]
+fn apply_default_and_base_layers(
+    profile: TargetProfile,
+    default_layers: Option<&(RawLayerPatch, ParsedOverlays)>,
+    base: &RawLayerPatch,
+    cfg: &mut SynthesizedConfig,
+    tracker: &mut ProfileBuildTracker,
+    key_mapping: &mut KeyMappingConfig,
+    emit_profile_warnings: bool,
+    sink: &mut DiagnosticSink,
+) -> BTreeMap<String, crate::parser::modes::ActiveModeState> {
+    let Some((default_base, default_overlays)) = default_layers else {
+        tracker.apply_layer(base, profile, cfg);
+        if let Some(ref km) = base.key_mapping {
+            km.apply_into(key_mapping);
+        }
+        return base.modes.as_ref().map_or_else(BTreeMap::new, |m| {
+            resolve_base_modes(m, key_mapping, profile, sink)
+        });
+    };
+
+    tracker.apply_layer(default_base, profile, cfg);
+    if let Some(ref km) = default_base.key_mapping {
+        km.apply_into(key_mapping);
+    }
+    let mut modes = default_base.modes.as_ref().map_or_else(BTreeMap::new, |m| {
+        resolve_base_modes(m, key_mapping, profile, sink)
+    });
+    for default_overlay in default_overlays.layers_for(profile) {
+        tracker.apply_layer(default_overlay, profile, cfg);
+        apply_overlay_modes_step(
+            &mut modes,
+            default_overlay.modes.as_ref(),
+            key_mapping,
+            default_overlay.key_mapping.as_ref(),
+            true,
+            profile,
+            false,
+            sink,
+        );
+    }
+    // Reset user-only declaration trackers after default layers.
+    tracker.modes_declared_at = None;
+    tracker.persistent_ws_declared = None;
+    tracker.has_key_notation_entries = false;
+
+    tracker.apply_layer(base, profile, cfg);
+    apply_overlay_modes_step(
+        &mut modes,
+        base.modes.as_ref(),
+        key_mapping,
+        base.key_mapping.as_ref(),
+        false,
+        profile,
+        emit_profile_warnings,
+        sink,
+    );
+    modes
+}
+
+/// Synthesizes one [`TargetProfile`] by sequentially layering
+/// `(optional default_base -> default_overlays) -> user_base -> user_overlays...` and running
 /// all post-overlay validations and cross-field checks.
+#[allow(clippy::too_many_arguments)]
 fn synthesize_profile(
     profile: TargetProfile,
     version: ConfigVersion,
+    default_layers: Option<&(RawLayerPatch, ParsedOverlays)>,
     base: &RawLayerPatch,
     overlays: &[&RawLayerPatch],
     opts: &ParseOptions,
@@ -746,16 +884,18 @@ fn synthesize_profile(
         ..SynthesizedConfig::default()
     };
     let mut tracker = ProfileBuildTracker::default();
-    tracker.apply_layer(base, profile, &mut cfg);
-
     let mut key_mapping = KeyMappingConfig::default();
-    if let Some(ref km) = base.key_mapping {
-        km.apply_into(&mut key_mapping);
-    }
 
-    let mut active_modes = base.modes.as_ref().map_or_else(BTreeMap::new, |m| {
-        resolve_base_modes(m, &key_mapping, profile, sink)
-    });
+    let mut active_modes = apply_default_and_base_layers(
+        profile,
+        default_layers,
+        base,
+        &mut cfg,
+        &mut tracker,
+        &mut key_mapping,
+        emit_profile_warnings,
+        sink,
+    );
 
     for overlay in overlays {
         tracker.apply_layer(overlay, profile, &mut cfg);
@@ -764,6 +904,7 @@ fn synthesize_profile(
             overlay.modes.as_ref(),
             &mut key_mapping,
             overlay.key_mapping.as_ref(),
+            true,
             profile,
             emit_profile_warnings,
             sink,

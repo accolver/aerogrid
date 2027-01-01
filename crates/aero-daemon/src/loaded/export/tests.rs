@@ -43,8 +43,7 @@ fn linux_fixture(
         &format!("config-version = 2\npersistent-workspaces = ['1','2']\n{settings}"),
         &ParseOptions {
             active_profile: profile,
-            inherited_env: std::collections::BTreeMap::new(),
-            running_experimental_native_tabs: None,
+            ..ParseOptions::default()
         },
     );
     assert_eq!(parsed.errors, []);

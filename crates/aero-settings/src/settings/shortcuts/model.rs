@@ -69,6 +69,7 @@ impl Binding {
 
 pub(super) struct Model {
     profile: TargetProfile,
+    merge_defaults: bool,
     pub mapping: KeyMappingConfig,
     pub modes: BTreeMap<String, Vec<Binding>>,
     labels: BTreeMap<String, String>,
@@ -82,13 +83,7 @@ impl Model {
     }
 
     pub fn id(&self, profile: TargetProfile, key: &str) -> Result<String, String> {
-        let (mods, logical, physical) = self.mapping.resolve_binding_key(key)?;
-        let code = if profile.is_linux() && !self.mapping.use_physical_preset {
-            logical.unwrap_or(physical)
-        } else {
-            physical
-        };
-        Ok(format_canonical_key_id(mods, code))
+        resolve_key_id(&self.mapping, profile, key)
     }
 
     pub fn rows(&self, mode: &str) -> &[Binding] {
@@ -134,6 +129,15 @@ impl Model {
     }
 
     pub fn load(doc: &DocumentMut, scope: &[&str], profile: TargetProfile) -> Self {
+        Self::load_with_defaults(doc, scope, profile, false)
+    }
+
+    pub fn load_with_defaults(
+        doc: &DocumentMut,
+        scope: &[&str],
+        profile: TargetProfile,
+        merge_defaults: bool,
+    ) -> Self {
         // The shared editor reads the complete host chain, but edits its
         // effective rows as peers. Never write a scoped unbind from this view.
         let shared = scope.is_empty();
@@ -157,10 +161,18 @@ impl Model {
             &source,
             &ParseOptions {
                 active_profile: profile,
+                merge_defaults,
                 ..ParseOptions::default()
             },
         );
-        Self::from_layers(doc, layer, profile, parsed.active_config(), shared)
+        Self::from_layers(
+            doc,
+            layer,
+            profile,
+            parsed.active_config(),
+            shared,
+            merge_defaults,
+        )
     }
 
     fn from_layers(
@@ -169,11 +181,13 @@ impl Model {
         profile: TargetProfile,
         config: &aero_config::SynthesizedConfig,
         shared: bool,
+        merge_defaults: bool,
     ) -> Self {
         let mut model = Self {
             mapping: config.key_mapping.clone(),
             labels: config.workspace_labels.clone(),
             profile,
+            merge_defaults,
             modes: BTreeMap::new(),
         };
         let mut layers: Vec<&[&str]> = vec![&[]];
@@ -187,55 +201,78 @@ impl Model {
             layers.push(scope);
         }
         let mut positions: BTreeMap<(String, String), usize> = BTreeMap::new();
-        for layer in layers {
-            let Some(declarations) = at(doc, layer)
-                .and_then(|v| v.get("mode"))
-                .and_then(Item::as_table_like)
-            else {
-                continue;
-            };
-            for (name, mode) in declarations.iter() {
-                model.modes.entry(name.into()).or_default();
-                let Some(table) = mode.get("binding").and_then(Item::as_table_like) else {
+        let default_doc = merge_defaults
+            .then(|| aero_config::DEFAULT_CONFIG_TOML.parse::<DocumentMut>().ok())
+            .flatten();
+        let sources: Vec<(&DocumentMut, bool)> = default_doc
+            .iter()
+            .map(|d| (d, true))
+            .chain(std::iter::once((doc, false)))
+            .collect();
+        for (src_doc, from_default) in sources {
+            for &layer in &layers {
+                let Some(declarations) = at(src_doc, layer)
+                    .and_then(|v| v.get("mode"))
+                    .and_then(Item::as_table_like)
+                else {
                     continue;
                 };
-                for (key, item) in table.iter() {
-                    let Some(value) = item.as_value() else {
+                for (name, mode) in declarations.iter() {
+                    model.modes.entry(name.into()).or_default();
+                    let Some(table) = mode.get("binding").and_then(Item::as_table_like) else {
                         continue;
                     };
-                    let resolved = shared || layer != scope;
-                    let id = model.id(profile, key).ok();
-                    if resolved
-                        && id
-                            .as_ref()
-                            .and_then(|id| config.modes.get(name)?.bindings.get(id))
-                            .is_none_or(|b| b.description_with_key_notation != key)
-                    {
-                        continue;
-                    }
-                    let rows = model.modes.entry(name.into()).or_default();
-                    let prior = id.and_then(|id| {
-                        let pos = (name.to_owned(), id);
-                        if resolved {
-                            Some(*positions.entry(pos).or_insert(rows.len()))
+                    for (key, item) in table.iter() {
+                        let Some(value) = item.as_value() else {
+                            continue;
+                        };
+                        let resolved = from_default || shared || layer != scope;
+                        let id = model.id(profile, key).ok();
+                        if merge_defaults && value.as_str() == Some("") {
+                            if !resolved
+                                && let Some(ref id) = id
+                                && let Some(rows) = model.modes.get_mut(name)
+                            {
+                                let mapping = &model.mapping;
+                                rows.retain(|r| {
+                                    resolve_key_id(mapping, profile, &r.key).as_ref() != Ok(id)
+                                });
+                                positions.remove(&(name.to_owned(), id.clone()));
+                            }
+                            continue;
+                        }
+                        if resolved
+                            && id
+                                .as_ref()
+                                .and_then(|id| config.modes.get(name)?.bindings.get(id))
+                                .is_none_or(|b| b.description_with_key_notation != key)
+                        {
+                            continue;
+                        }
+                        let rows = model.modes.entry(name.into()).or_default();
+                        let prior = id.and_then(|id| {
+                            let pos = (name.to_owned(), id);
+                            if resolved {
+                                Some(*positions.entry(pos).or_insert(rows.len()))
+                            } else {
+                                positions.remove(&pos)
+                            }
+                        });
+                        let mut row = Binding {
+                            key: key.into(),
+                            source_key: table.key(key).cloned().unwrap_or_else(|| Key::new(key)),
+                            value: value.clone(),
+                            inherited: !shared && resolved,
+                            shadow: None,
+                        };
+                        if let Some(i) = prior.filter(|i| *i < rows.len()) {
+                            if !resolved {
+                                row.shadow = Some(rows[i].key.clone());
+                            }
+                            rows[i] = row;
                         } else {
-                            positions.remove(&pos)
+                            rows.push(row);
                         }
-                    });
-                    let mut row = Binding {
-                        key: key.into(),
-                        source_key: table.key(key).cloned().unwrap_or_else(|| Key::new(key)),
-                        value: value.clone(),
-                        inherited: !shared && resolved,
-                        shadow: None,
-                    };
-                    if let Some(i) = prior.filter(|i| *i < rows.len()) {
-                        if !resolved {
-                            row.shadow = Some(rows[i].key.clone());
-                        }
-                        rows[i] = row;
-                    } else {
-                        rows.push(row);
                     }
                 }
             }
@@ -301,10 +338,22 @@ impl Model {
         let mut draft = doc.clone();
         // A deleted platform-only key has no root diff. Give reconciliation
         // its old value in the comparison copy only, including for renames.
+        // In merged-defaults mode, deleting a key that exists in DEFAULT_CONFIG_TOML
+        // must write `key = ""` so it does not resurrect from defaults on reload.
+        let default_mode = self.default_mode_bindings(doc, mode);
         for row in removed {
             let key = self.shared_key(&root, &row.key)?;
             let actual = self.root_key(doc, mode, &key)?;
-            if let Some(actual) = actual {
+            if default_mode.as_ref().is_some_and(|m| {
+                self.id(self.profile, &key)
+                    .is_ok_and(|id| m.bindings.contains_key(&id))
+            }) {
+                let target = actual.as_deref().unwrap_or(&key);
+                set(&mut draft, &path, target, Value::from(""))?;
+                if actual.is_none() {
+                    set(&mut before, &path, target, row.value.clone())?;
+                }
+            } else if let Some(actual) = actual {
                 table_mut(&mut draft, &path)?.remove(&actual);
             } else {
                 set(&mut before, &path, &key, row.value.clone())?;
@@ -358,6 +407,68 @@ impl Model {
         let (mods, logical, physical) = self.mapping.resolve_binding_key(key)?;
         Ok(format_canonical_key_id(mods, logical.unwrap_or(physical)))
     }
+
+    fn default_mode_bindings(
+        &self,
+        doc: &DocumentMut,
+        mode: &str,
+    ) -> Option<aero_config::ModeConfig> {
+        if !self.merge_defaults {
+            return None;
+        }
+        // Synthesize defaults under the user's active `[key-mapping]` so canonical key IDs
+        // match `self.id(...)` even when Dvorak, Colemak, or custom remappings are active.
+        let mut mapping_only = DocumentMut::new();
+        if let Some(km) = doc.get("key-mapping") {
+            mapping_only.insert("key-mapping", km.clone());
+        }
+        if let Some(os) = doc.get("os").and_then(Item::as_table_like) {
+            for (os_key, os_item) in os.iter() {
+                if let Some(km) = os_item.get("key-mapping")
+                    && let Ok(tbl) = table_mut(&mut mapping_only, &["os", os_key])
+                {
+                    tbl.insert("key-mapping", km.clone());
+                }
+                if os_key == "linux"
+                    && let Some(linux) = os_item.as_table_like()
+                {
+                    for sub in ["x11", "wayland", "gnome", "kde"] {
+                        if let Some(km) = linux.get(sub).and_then(|s| s.get("key-mapping"))
+                            && let Ok(tbl) = table_mut(&mut mapping_only, &["os", "linux", sub])
+                        {
+                            tbl.insert("key-mapping", km.clone());
+                        }
+                    }
+                }
+            }
+        }
+        aero_config::parse_config_str(
+            &mapping_only.to_string(),
+            &ParseOptions {
+                active_profile: self.profile,
+                merge_defaults: true,
+                ..ParseOptions::default()
+            },
+        )
+        .active_config()
+        .modes
+        .get(mode)
+        .cloned()
+    }
+}
+
+fn resolve_key_id(
+    mapping: &KeyMappingConfig,
+    profile: TargetProfile,
+    key: &str,
+) -> Result<String, String> {
+    let (mods, logical, physical) = mapping.resolve_binding_key(key)?;
+    let code = if profile.is_linux() && !mapping.use_physical_preset {
+        logical.unwrap_or(physical)
+    } else {
+        physical
+    };
+    Ok(format_canonical_key_id(mods, code))
 }
 
 /// None for `new` means remove. An inherited edit writes only in the selected layer.

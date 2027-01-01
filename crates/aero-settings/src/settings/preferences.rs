@@ -373,6 +373,7 @@ impl Preferences {
         search: &str,
         profile: TargetProfile,
         monitors: &[MonitorSnap],
+        merge_defaults: bool,
     ) {
         let all = page == "Search";
         let query = search.to_lowercase().replace(['-', '.', '_'], " ");
@@ -407,7 +408,7 @@ impl Preferences {
             }
             shown = true;
             if !all && matches!(first.kind, Kind::Labels) {
-                self.labels(ui, doc, &[], workspaces, monitors);
+                self.labels(ui, doc, &[], workspaces, monitors, merge_defaults);
                 continue;
             }
             let heading = if all && first.page != page {
@@ -902,6 +903,7 @@ mod tests {
                         query,
                         TargetProfile::MacOs,
                         &monitors,
+                        false,
                     );
                 });
             });
@@ -948,6 +950,7 @@ mod tests {
                     "",
                     TargetProfile::MacOs,
                     &[],
+                    false,
                 );
             });
         });
@@ -958,7 +961,9 @@ mod tests {
     #[test]
     fn config_version_setting_is_removed_from_catalog() {
         assert!(
-            FIELDS.iter().all(|f| f.key != "config-version" && f.title != "Configuration version"),
+            FIELDS
+                .iter()
+                .all(|f| f.key != "config-version" && f.title != "Configuration version"),
             "Configuration version setting must not appear in Settings catalog"
         );
     }
