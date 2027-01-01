@@ -219,8 +219,9 @@ fn rejects_stale_or_unauthorized_gestures() -> Result<(), Box<dyn Error>> {
 fn identical_bytes_at_a_new_accepted_path_invalidate_queued_gestures() -> Result<(), Box<dyn Error>>
 {
     let dir = tempfile::tempdir()?;
-    let first = dir.path().join("first.toml");
-    let second = dir.path().join("second.toml");
+    let root = dir.path().canonicalize()?;
+    let first = root.join("first.toml");
+    let second = root.join("second.toml");
     std::fs::write(&first, CONFIG)?;
     std::fs::write(&second, CONFIG)?;
     let (mut brain, stale) = setup(&first)?;
