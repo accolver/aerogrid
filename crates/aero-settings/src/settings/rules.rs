@@ -1,5 +1,6 @@
 //! Launch preferences for the settings page and the focused tray editor.
 mod config;
+mod custom;
 
 use aero_daemon::desktop::{
     AppIcon, MAX_APP_ICON_PNG_SIDE, resolve_app_icon, validate_png_dimensions,
@@ -10,7 +11,7 @@ use toml_edit::DocumentMut;
 
 use super::{Snapshot, design, shortcuts::workspace_shortcut};
 pub(super) use config::callback_workspaces;
-use config::{Rule, active_scope, custom_callbacks_toml, effective, ids, label, write};
+use config::{Rule, active_scope, effective, ids, label, write};
 
 pub(super) fn count(doc: &DocumentMut) -> usize {
     ids(doc).len()
@@ -24,6 +25,7 @@ pub(super) struct Rules {
     highlighted: Option<String>,
     scroll_to_highlighted: bool,
     invalid_table: bool,
+    show_guide: bool,
     icons: HashMap<String, Option<egui::TextureHandle>>,
 }
 
@@ -34,6 +36,7 @@ impl std::fmt::Debug for Rules {
             .field("highlighted", &self.highlighted)
             .field("scroll_to_highlighted", &self.scroll_to_highlighted)
             .field("invalid_table", &self.invalid_table)
+            .field("show_guide", &self.show_guide)
             .field("cached_icons", &self.icons.len())
             .finish()
     }
@@ -132,6 +135,7 @@ struct Draft {
 struct View<'a> {
     doc: &'a DocumentMut,
     snapshot: &'a Snapshot,
+    callbacks: config::Callbacks<'a>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -213,20 +217,23 @@ impl Picker {
 }
 
 impl View<'_> {
+    fn app_name<'a>(&'a self, id: &'a str) -> &'a str {
+        self.snapshot
+            .apps
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.name.as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(id)
+    }
+
     fn app(
         &self,
         ui: &mut egui::Ui,
         id: &str,
         icons: &mut HashMap<String, Option<egui::TextureHandle>>,
     ) {
-        let name = self
-            .snapshot
-            .apps
-            .iter()
-            .find(|a| a.id == id)
-            .map(|a| a.name.as_str())
-            .filter(|name| !name.is_empty())
-            .unwrap_or(id);
+        let name = self.app_name(id);
         let width = ui.available_width();
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(32.0), egui::Sense::hover());
@@ -531,6 +538,11 @@ impl View<'_> {
                             self.row(ui, Some(id), is_highlighted, has_rule, icons)
                         })
                         .inner;
+                    if self.callbacks.launch_ids.contains(id) {
+                        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
+                            ui.colored_label(design::muted(ui), "Editing this app replaces its simple window rules in TOML. Removing it clears those rules.");
+                        });
+                    }
                     if is_highlighted && *scroll_to_highlighted {
                         response.scroll_to_me(Some(egui::Align::Center));
                         *scroll_to_highlighted = false;
@@ -544,34 +556,7 @@ impl View<'_> {
             .inner;
         ui.add_space(10.0);
         ui.colored_label(design::muted(ui), "“Current” uses the workspace you’re on at launch. Turn off Float and choose Current to clear the rule. Edits apply across operating systems.");
-        self.custom_rules(ui);
         edit
-    }
-
-    fn custom_rules(&self, ui: &mut egui::Ui) {
-        ui.add_space(18.0);
-        ui.label(design::bold("Custom rules", 14.0));
-        ui.add_space(4.0);
-        design::card(ui).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let mut found = false;
-            for scope in config::SCOPES {
-                if let Some(callbacks) = custom_callbacks_toml(self.doc, scope) {
-                    found = true;
-                    ui.push_id(scope, |ui| {
-                        ui.collapsing("Window detection rules", |ui| {
-                            ui.label("App rules override simple app-ID callbacks and replace them on edit. Custom rules below run after launch rules; edit them in your configuration file.");
-                            ui.monospace(callbacks);
-                        });
-                    });
-                }
-            }
-            if !found {
-                ui.collapsing("Window detection rules", |ui| {
-                    ui.label("Add on-window-detected callbacks in your configuration file to match specific windows. Simple app-ID callbacks appear under Launch rules above and are replaced on edit.");
-                });
-            }
-        });
     }
 }
 
@@ -613,18 +598,22 @@ impl Rules {
         ui: &mut egui::Ui,
         doc: &mut DocumentMut,
         snapshot: &Snapshot,
-        _scope: &[&str],
-    ) {
-        let view = View { doc, snapshot };
-        let edit = ui
+    ) -> bool {
+        let view = View {
+            doc,
+            snapshot,
+            callbacks: config::callbacks(doc),
+        };
+        let (edit, open_config) = ui
             .push_id("rules", |ui| {
-                view.page(
+                let edit = view.page(
                     ui,
                     &mut self.adding,
                     self.highlighted.as_deref(),
                     &mut self.scroll_to_highlighted,
                     &mut self.icons,
-                )
+                );
+                (edit, view.custom_rules(ui, &mut self.show_guide))
             })
             .inner;
         if let Some((id, rule)) = edit {
@@ -638,6 +627,7 @@ impl Rules {
                 "Check the app ID and app-launch table in your configuration.",
             );
         }
+        open_config
     }
 }
 
