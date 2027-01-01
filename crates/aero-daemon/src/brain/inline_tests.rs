@@ -1,3 +1,5 @@
+mod placement;
+
 use super::*;
 use crate::desktop::Editor;
 use crate::wal::FaultWalWriter;
