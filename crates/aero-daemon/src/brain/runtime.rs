@@ -36,7 +36,7 @@ const MAX_PENDING_COORDINATOR_OPS: usize = 1024;
 const DEADLINE_SWEEP_INTERVAL: Duration = Duration::from_millis(50);
 
 enum ActorMsg {
-    PlatformEvent(PlatformEvent),
+    PlatformEvent(PlatformEvent, u64),
     IpcRequest {
         request_id: u64,
         request: ClientRequest,
@@ -79,6 +79,7 @@ pub struct DaemonHandle {
     #[cfg(target_os = "linux")]
     kwin_debug: Option<Arc<KwinDebug>>,
     tx: mpsc::Sender<ActorMsg>,
+    lock_epoch: Arc<AtomicU64>,
     next_request_id: Arc<AtomicU64>,
     hub: Arc<SubscriberHub>,
     shutdown_tx: watch::Sender<bool>,
@@ -262,6 +263,7 @@ impl DaemonHandle {
         }
         brain.set_defer_shutdown_restore(defer_shutdown_restore);
         brain.settings_editor = settings_editor;
+        let lock_epoch = Arc::clone(&brain.inline.lock_epoch);
         let tx_for_plans = tx.clone();
         tokio::spawn(run_actor_loop(
             brain,
@@ -276,6 +278,7 @@ impl DaemonHandle {
             #[cfg(target_os = "linux")]
             kwin_debug,
             tx,
+            lock_epoch,
             next_request_id: Arc::new(AtomicU64::new(1)),
             hub,
             shutdown_tx,
@@ -287,14 +290,24 @@ impl DaemonHandle {
         Arc::clone(&self.hub)
     }
 
+    // Stamp unlocks at ingress, not delivery: a queued unlock must never clear a later lock.
+    fn observe_session(&self, event: &PlatformEvent) -> u64 {
+        match event {
+            PlatformEvent::SessionLocked { .. } => self.lock_epoch.fetch_add(1, Ordering::AcqRel),
+            PlatformEvent::SessionUnlocked { .. } => self.lock_epoch.load(Ordering::Acquire),
+            _ => 0,
+        }
+    }
+
     /// Injects a [`PlatformEvent`] into the running Brain actor (non-blocking bounded send).
     pub async fn send_platform_event(&self, event: PlatformEvent) {
-        let _ = self.tx.send(ActorMsg::PlatformEvent(event)).await;
+        let epoch = self.observe_session(&event);
+        let _ = self.tx.send(ActorMsg::PlatformEvent(event, epoch)).await;
     }
 
     /// Best-effort non-blocking try-send for synchronous backend callbacks.
     pub fn try_send_platform_event(&self, event: PlatformEvent) {
-        let _ = self.tx.try_send(ActorMsg::PlatformEvent(event));
+        let _ = self.try_send_platform_event_or_return(event);
     }
 
     /// Sends a [`PlatformEvent`] from a dedicated non-Tokio OS worker thread (e.g. `aero-x11-worker`).
@@ -314,11 +327,12 @@ impl DaemonHandle {
             | PlatformEvent::ExternalDesktopSwitchRequested { .. }
             | PlatformEvent::ExternalMoveWindowToDesktopRequested { .. }
             | PlatformEvent::ExternalCloseWindowRequested { .. } => {
-                let _ = self.tx.try_send(ActorMsg::PlatformEvent(event));
+                let _ = self.try_send_platform_event_or_return(event);
             }
             causal => {
+                let epoch = self.observe_session(&causal);
                 if let Err(mpsc::error::TrySendError::Full(msg)) =
-                    self.tx.try_send(ActorMsg::PlatformEvent(causal))
+                    self.tx.try_send(ActorMsg::PlatformEvent(causal, epoch))
                 {
                     on_full();
                     let _ = self.tx.blocking_send(msg);
@@ -337,8 +351,9 @@ impl DaemonHandle {
         &self,
         event: PlatformEvent,
     ) -> Result<(), PlatformEvent> {
-        match self.tx.try_send(ActorMsg::PlatformEvent(event)) {
-            Err(mpsc::error::TrySendError::Full(ActorMsg::PlatformEvent(ev))) => Err(ev),
+        let epoch = self.observe_session(&event);
+        match self.tx.try_send(ActorMsg::PlatformEvent(event, epoch)) {
+            Err(mpsc::error::TrySendError::Full(ActorMsg::PlatformEvent(ev, _))) => Err(ev),
             Ok(())
             | Err(mpsc::error::TrySendError::Closed(_) | mpsc::error::TrySendError::Full(_)) => {
                 Ok(())
@@ -374,7 +389,7 @@ impl DaemonHandle {
     pub fn request_shutdown(&self) {
         let _ = self
             .tx
-            .try_send(ActorMsg::PlatformEvent(PlatformEvent::ShutdownRequested));
+            .try_send(ActorMsg::PlatformEvent(PlatformEvent::ShutdownRequested, 0));
         self.shutdown_tx.send_replace(true);
     }
 
@@ -559,13 +574,13 @@ async fn run_actor_loop(
                 // An inbox completion or Settings action can win the select over a due sweep.
                 brain.expire_rule_write(now);
                 match msg {
-                    ActorMsg::PlatformEvent(ev) => {
+                    ActorMsg::PlatformEvent(ev, epoch) => {
                         let is_shutdown = matches!(ev, PlatformEvent::ShutdownRequested);
                         if matches!(ev, PlatformEvent::TrayAction { action: aero_platform::TrayAction::ReloadConfig, .. })
                             && brain.profile == aero_config::TargetProfile::MacOs && !brain.is_enabled() && can_reload_manual(&brain) {
                             watcher.request_reload(ReloadSource::Manual, brain.explicit_config_path(), &plan_feedback_tx);
                         }
-                        brain.push_platform_event(ev);
+                        brain.push_observed_platform_event(ev, epoch);
                         brain.drain_all(now);
                         flush_outputs(&mut brain, &mut pending_replies, &coord_dispatcher, &plan_feedback_tx, &exec_dispatcher);
                         if is_shutdown {
@@ -983,11 +998,14 @@ async fn run_coordinator_worker(
                     .await
                 {
                     let _ = feedback_tx
-                        .send(ActorMsg::PlatformEvent(PlatformEvent::RpcResult {
-                            token,
-                            result: Err(aero_platform::PlatformError::BridgeDisconnected),
-                            at: sim_now(started),
-                        }))
+                        .send(ActorMsg::PlatformEvent(
+                            PlatformEvent::RpcResult {
+                                token,
+                                result: Err(aero_platform::PlatformError::BridgeDisconnected),
+                                at: sim_now(started),
+                            },
+                            0,
+                        ))
                         .await;
                 }
             }
@@ -1009,10 +1027,13 @@ async fn run_coordinator_worker(
                 }
                 for outcome in outcomes {
                     if feedback_tx
-                        .send(ActorMsg::PlatformEvent(PlatformEvent::ApplyOutcome {
-                            outcome,
-                            at: sim_now(started),
-                        }))
+                        .send(ActorMsg::PlatformEvent(
+                            PlatformEvent::ApplyOutcome {
+                                outcome,
+                                at: sim_now(started),
+                            },
+                            0,
+                        ))
                         .await
                         .is_err()
                     {
@@ -1349,12 +1370,15 @@ impl PlatformBackend for HeadlessMockBackend {
 const MAX_FIFO_OVERFLOW_EVENTS: usize = 2048;
 
 enum FifoSinkState {
-    Buffering(VecDeque<PlatformEvent>),
+    Buffering {
+        events: VecDeque<(PlatformEvent, u64)>,
+        lock_epoch: u64,
+    },
     Attached {
         handle: DaemonHandle,
         rt_handle: tokio::runtime::Handle,
         on_shutdown: Arc<dyn Fn() + Send + Sync>,
-        overflow: VecDeque<PlatformEvent>,
+        overflow: VecDeque<(PlatformEvent, u64)>,
         drainer_active: bool,
     },
 }
@@ -1382,7 +1406,10 @@ impl FifoPlatformEventSink {
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(FifoSinkState::Buffering(VecDeque::new())),
+            state: Mutex::new(FifoSinkState::Buffering {
+                events: VecDeque::new(),
+                lock_epoch: 0,
+            }),
         })
     }
 
@@ -1407,12 +1434,16 @@ impl FifoPlatformEventSink {
                 return;
             };
             match &mut *guard {
-                FifoSinkState::Buffering(buf) => {
-                    if buf.len() < MAX_FIFO_OVERFLOW_EVENTS || !Self::is_coalescable_noise(&ev) {
-                        if buf.len() >= MAX_FIFO_OVERFLOW_EVENTS {
-                            let _ = buf.pop_front();
+                FifoSinkState::Buffering { events, lock_epoch } => {
+                    // A startup lock must survive even eviction of its FIFO entry.
+                    if matches!(ev, PlatformEvent::SessionLocked { .. }) {
+                        *lock_epoch = lock_epoch.wrapping_add(1);
+                    }
+                    if events.len() < MAX_FIFO_OVERFLOW_EVENTS || !Self::is_coalescable_noise(&ev) {
+                        if events.len() >= MAX_FIFO_OVERFLOW_EVENTS {
+                            let _ = events.pop_front();
                         }
-                        buf.push_back(ev);
+                        events.push_back((ev, *lock_epoch));
                     }
                     return;
                 }
@@ -1423,6 +1454,7 @@ impl FifoPlatformEventSink {
                     overflow,
                     drainer_active,
                 } => {
+                    let epoch = handle.observe_session(&ev);
                     if is_shutdown {
                         shutdown_cb = Some(Arc::clone(on_shutdown));
                     }
@@ -1432,16 +1464,19 @@ impl FifoPlatformEventSink {
                             if overflow.len() >= MAX_FIFO_OVERFLOW_EVENTS {
                                 let _ = overflow.pop_front();
                             }
-                            overflow.push_back(ev);
+                            overflow.push_back((ev, epoch));
                         }
                         if !*drainer_active {
                             *drainer_active = true;
                             spawn_drainer = Some((handle.clone(), rt_handle.clone()));
                         }
-                    } else if let Err(unsent) = handle.try_send_platform_event_or_return(ev)
+                    } else if let Err(mpsc::error::TrySendError::Full(ActorMsg::PlatformEvent(
+                        unsent,
+                        _,
+                    ))) = handle.tx.try_send(ActorMsg::PlatformEvent(ev, epoch))
                         && !Self::is_coalescable_noise(&unsent)
                     {
-                        overflow.push_back(unsent);
+                        overflow.push_back((unsent, epoch));
                         *drainer_active = true;
                         spawn_drainer = Some((handle.clone(), rt_handle.clone()));
                     }
@@ -1460,7 +1495,7 @@ impl FifoPlatformEventSink {
         }
     }
 
-    async fn run_single_drainer(self: Arc<Self>, handle: DaemonHandle) {
+    async fn run_single_drainer(&self, handle: DaemonHandle) {
         loop {
             let next_ev = {
                 let Ok(mut guard) = self.state.lock() else {
@@ -1479,13 +1514,13 @@ impl FifoPlatformEventSink {
                             None
                         }
                     }
-                    FifoSinkState::Buffering(_) => return,
+                    FifoSinkState::Buffering { .. } => return,
                 }
             };
-            let Some(ev) = next_ev else {
+            let Some((ev, epoch)) = next_ev else {
                 return;
             };
-            handle.send_platform_event(ev).await;
+            let _ = handle.tx.send(ActorMsg::PlatformEvent(ev, epoch)).await;
         }
     }
 
@@ -1496,34 +1531,35 @@ impl FifoPlatformEventSink {
         rt_handle: tokio::runtime::Handle,
         on_shutdown: Arc<dyn Fn() + Send + Sync>,
     ) {
-        loop {
-            let batch = {
-                let Ok(mut guard) = self.state.lock() else {
-                    return;
-                };
-                match &mut *guard {
-                    FifoSinkState::Buffering(buf) if buf.is_empty() => {
-                        *guard = FifoSinkState::Attached {
-                            handle,
-                            rt_handle,
-                            on_shutdown,
-                            overflow: VecDeque::new(),
-                            drainer_active: false,
-                        };
-                        return;
-                    }
-                    FifoSinkState::Buffering(buf) => std::mem::take(buf),
-                    FifoSinkState::Attached { .. } => return,
-                }
+        // Observe the entire startup backlog before the first send can yield. While
+        // it drains, new arrivals already use the attached handle's lifecycle fence.
+        let (batch, base) = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
             };
-            for ev in batch {
-                let is_shutdown = matches!(ev, PlatformEvent::ShutdownRequested);
-                handle.send_platform_event(ev).await;
-                if is_shutdown {
-                    on_shutdown();
-                }
+            let FifoSinkState::Buffering { events, lock_epoch } = &mut *guard else {
+                return;
+            };
+            let base = handle.lock_epoch.fetch_add(*lock_epoch, Ordering::AcqRel);
+            let batch = std::mem::take(events);
+            *guard = FifoSinkState::Attached {
+                handle: handle.clone(),
+                rt_handle,
+                on_shutdown: Arc::clone(&on_shutdown),
+                overflow: VecDeque::new(),
+                drainer_active: true,
+            };
+            (batch, base)
+        };
+        for (ev, epoch) in batch {
+            let epoch = epoch.wrapping_add(base);
+            let is_shutdown = matches!(ev, PlatformEvent::ShutdownRequested);
+            let _ = handle.tx.send(ActorMsg::PlatformEvent(ev, epoch)).await;
+            if is_shutdown {
+                on_shutdown();
             }
         }
+        self.run_single_drainer(handle).await;
     }
 }
 
@@ -1634,6 +1670,7 @@ mod fifo_sink_tests {
                     read_only: daemon_ro,
                 })),
                 tx: tx.clone(),
+                lock_epoch: Arc::default(),
                 next_request_id: Arc::new(AtomicU64::new(1)),
                 hub,
                 shutdown_tx: watch::channel(false).0,
@@ -1711,6 +1748,7 @@ mod fifo_sink_tests {
             #[cfg(target_os = "linux")]
             kwin_debug: None,
             tx,
+            lock_epoch: Arc::default(),
             next_request_id: Arc::new(AtomicU64::new(1)),
             hub: SubscriberHub::new(),
             shutdown_tx: watch::channel(false).0,
@@ -1746,12 +1784,86 @@ mod fifo_sink_tests {
             let mut expected = PlatformEvent::SessionUnlocked { at };
             for event in events {
                 assert_eq!(admission.recv().await, Some(()));
-                assert!(matches!(rx.recv().await, Some(ActorMsg::PlatformEvent(actual)) if actual == expected));
+                assert!(matches!(rx.recv().await, Some(ActorMsg::PlatformEvent(actual, _)) if actual == expected));
                 expected = event;
             }
-            assert!(matches!(rx.recv().await, Some(ActorMsg::PlatformEvent(actual)) if actual == expected));
+            assert!(matches!(rx.recv().await, Some(ActorMsg::PlatformEvent(actual, _)) if actual == expected));
             assert!(writer.await.is_ok());
         }).await.unwrap_or_else(|_| panic!("worker delivery stalled"));
+    }
+
+    #[tokio::test]
+    async fn lock_ingress_fences_writes_before_fifo_or_actor_delivery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::brain::inline_tests::{CONFIG, setup, submit};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, CONFIG)?;
+        for case in ["full", "ready", "startup"] {
+            let (mut brain, mut edit) = setup(&path)?;
+            let (tx, mut rx) = mpsc::channel(1);
+            let handle = DaemonHandle {
+                #[cfg(target_os = "linux")]
+                kwin_debug: None,
+                tx,
+                lock_epoch: Arc::clone(&brain.inline.lock_epoch),
+                next_request_id: Arc::new(AtomicU64::new(1)),
+                hub: SubscriberHub::new(),
+                shutdown_tx: watch::channel(false).0,
+            };
+            let sink = FifoPlatformEventSink::new();
+            submit(&mut brain, &edit);
+            let job = brain.take_rule_write().ok_or("missing write")?;
+            let lock = PlatformEvent::SessionLocked { at: SimInstant(25) };
+            if case == "startup" {
+                sink.push(lock.clone());
+            }
+            sink.attach(handle, tokio::runtime::Handle::current(), Arc::new(|| {}))
+                .await;
+            if case == "full" {
+                sink.push(PlatformEvent::FullRefreshRequested { epoch: 1 });
+            }
+            if case != "startup" {
+                sink.push(lock);
+            }
+            // The actor has consumed nothing, even when the lock fit in its inbox.
+            let result = job.save();
+            assert!(result.is_err(), "commit survived queued lock ({case})");
+            assert_eq!(std::fs::read_to_string(&path)?, CONFIG);
+            assert!(!brain.rule_write_completed(&job, result));
+            edit.request_id += 1;
+            submit(&mut brain, &edit);
+            assert!(
+                brain.take_rule_write().is_none(),
+                "admitted behind pending lock"
+            );
+            assert!(brain.settings_snapshot_for(None, false).is_none());
+
+            // Even after an unlock and live activity, a newer queued lock must
+            // keep admission closed. Only the final unlock can release it.
+            sink.push(PlatformEvent::SessionUnlocked { at: SimInstant(26) });
+            sink.push(PlatformEvent::SessionLocked { at: SimInstant(27) });
+            sink.push(PlatformEvent::SessionUnlocked { at: SimInstant(28) });
+            if case == "full" {
+                assert!(matches!(
+                    rx.try_recv()?,
+                    ActorMsg::PlatformEvent(PlatformEvent::FullRefreshRequested { .. }, _)
+                ));
+            }
+            for at in 25..=28 {
+                let Some(ActorMsg::PlatformEvent(event, epoch)) =
+                    tokio::time::timeout(Duration::from_secs(3), rx.recv()).await?
+                else {
+                    return Err("missing lifecycle event".into());
+                };
+                brain.push_observed_platform_event(event, epoch);
+                brain.drain_all(SimInstant(at));
+                brain.auto_unlock_on_live_activity();
+                assert_eq!(brain.local_tray_details().locked, at != 28);
+                assert_eq!(brain.settings_snapshot_for(None, false).is_some(), at == 28);
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1774,12 +1886,12 @@ mod fifo_sink_tests {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let FifoSinkState::Buffering(buf) = &*guard else {
+        let FifoSinkState::Buffering { events: buf, .. } = &*guard else {
             panic!("unexpected attached state")
         };
         assert!(matches!(
             buf.front(),
-            Some(PlatformEvent::SessionLocked { .. })
+            Some((PlatformEvent::SessionLocked { .. }, _))
         ));
         assert_eq!(buf.len(), MAX_FIFO_OVERFLOW_EVENTS);
     }
@@ -1792,6 +1904,7 @@ mod fifo_sink_tests {
             #[cfg(target_os = "linux")]
             kwin_debug: None,
             tx,
+            lock_epoch: Arc::default(),
             next_request_id: Arc::new(AtomicU64::new(1)),
             hub: SubscriberHub::new(),
             shutdown_tx,
@@ -1825,6 +1938,7 @@ mod fifo_sink_tests {
             #[cfg(target_os = "linux")]
             kwin_debug: None,
             tx,
+            lock_epoch: Arc::default(),
             next_request_id: Arc::new(AtomicU64::new(1)),
             hub: SubscriberHub::new(),
             shutdown_tx,
@@ -1851,7 +1965,7 @@ mod fifo_sink_tests {
             let Some(msg) = rx.recv().await else {
                 break;
             };
-            if let ActorMsg::PlatformEvent(PlatformEvent::WindowDestroyed { handle, .. }) = msg {
+            if let ActorMsg::PlatformEvent(PlatformEvent::WindowDestroyed { handle, .. }, _) = msg {
                 received_handles.push(handle.0);
             }
         }

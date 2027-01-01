@@ -7,6 +7,7 @@ use aero_platform::backend::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) struct RuleWrite {
     edit: TrayRuleEdit,
@@ -17,6 +18,8 @@ pub(super) struct RuleWrite {
     explicit: bool,
     native_tabs: bool,
     permit: OneShotPermit,
+    lock_epoch: Arc<AtomicU64>,
+    authorized_epoch: u64,
 }
 
 impl RuleWrite {
@@ -27,7 +30,12 @@ impl RuleWrite {
             self.native_tabs,
             &self.id,
             &self.edit,
-            || self.permit.claim(),
+            // The epoch load after claiming is the lifecycle linearization point:
+            // a lock at ingress wins even if its actor message is still buffered.
+            || {
+                self.permit.claim()
+                    && self.lock_epoch.load(Ordering::Acquire) == self.authorized_epoch
+            },
         )
     }
 }
@@ -98,6 +106,9 @@ pub(super) struct InlineEditor {
     pub(super) revision: Option<[u8; 32]>,
     // IPC activity can thaw the world but cannot unlock a user session.
     pub(super) locked: bool,
+    pub(super) lock_epoch: Arc<AtomicU64>,
+    // Only an unlock processed by the Brain acknowledges the locks that preceded it.
+    pub(super) unlocked_epoch: u64,
     last_request: u64,
     pending: Option<Pending>,
     feedback: Option<TrayRuleFeedback>,
@@ -110,6 +121,10 @@ impl InlineEditor {
             revision,
             ..Self::default()
         }
+    }
+
+    pub(super) fn is_locked(&self) -> bool {
+        self.locked || self.lock_epoch.load(Ordering::Acquire) != self.unlocked_epoch
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -149,7 +164,8 @@ fn representative<'a>(mac: &'a MacTrayDetails, edit: &TrayRuleEdit) -> Option<&'
 
 impl DaemonBrain {
     pub(super) fn populate_inline_details(&self, mac: &mut MacTrayDetails) {
-        mac.locked = self.inline.locked || self.world.is_lock_frozen() || self.shutdown_requested;
+        mac.locked =
+            self.inline.is_locked() || self.world.is_lock_frozen() || self.shutdown_requested;
         mac.settings_open = self
             .settings_editor
             .as_ref()
@@ -210,6 +226,8 @@ impl DaemonBrain {
             explicit: mac.explicit,
             native_tabs: mac.native_tabs,
             permit: OneShotPermit::default(),
+            lock_epoch: Arc::clone(&self.inline.lock_epoch),
+            authorized_epoch: self.inline.unlocked_epoch,
         })
     }
 

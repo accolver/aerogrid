@@ -17,7 +17,7 @@
 use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -1363,11 +1363,14 @@ fn register_main_thread_observers(
         frontmost_pid,
         Arc::clone(focused_monitor_id),
     );
+    let session = Arc::new(SessionConditions::default());
     workspace_tokens.extend(register_workspace_session_observers(
         engine,
         focused_monitor_id,
+        &session,
     ));
-    let distributed_tokens = register_distributed_screen_lock_observers(engine, focused_monitor_id);
+    let distributed_tokens =
+        register_distributed_screen_lock_observers(engine, focused_monitor_id, &session);
     let default_tokens = register_display_param_observer(engine, Arc::clone(primary_screen_height));
 
     let mouse_down_monitor = {
@@ -1500,9 +1503,70 @@ fn register_workspace_app_observers(
     ws_tokens
 }
 
+// The three notification pairs are independent. In particular a display can wake
+// onto the lock screen, and activating a user session is not a screen unlock.
+#[derive(Clone, Copy)]
+enum SessionCondition {
+    DisplayAsleep = 1,
+    Inactive = 2,
+    ScreenLocked = 4,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionTransition {
+    Lock,
+    Unlock,
+    Unchanged,
+}
+
+#[derive(Default)]
+struct SessionConditions(AtomicU8);
+
+impl SessionConditions {
+    fn update(&self, condition: SessionCondition, active: bool) -> SessionTransition {
+        let bit = condition as u8;
+        if active {
+            self.0.fetch_or(bit, Ordering::AcqRel);
+            SessionTransition::Lock
+        } else if self.0.fetch_and(!bit, Ordering::AcqRel) == bit {
+            SessionTransition::Unlock
+        } else {
+            SessionTransition::Unchanged
+        }
+    }
+
+    fn screen_locked(&self) -> bool {
+        self.0.load(Ordering::Acquire) & !(SessionCondition::DisplayAsleep as u8) != 0
+    }
+
+    fn notify(
+        &self,
+        condition: SessionCondition,
+        active: bool,
+        engine: &MacOsEngine<LiveMacOsDriver>,
+        focused_monitor_id: &Arc<Mutex<Option<String>>>,
+    ) {
+        // Fence the writer before dismissal or any other reentrant AppKit call.
+        match self.update(condition, active) {
+            SessionTransition::Lock => engine.on_session_locked(),
+            SessionTransition::Unlock => engine.on_session_unlocked(),
+            SessionTransition::Unchanged => {}
+        }
+        match condition {
+            SessionCondition::DisplayAsleep => {
+                set_secure_input_display_asleep_on_main(active, focused_monitor_id);
+            }
+            SessionCondition::Inactive | SessionCondition::ScreenLocked => {
+                set_secure_input_screen_locked_on_main(self.screen_locked(), focused_monitor_id);
+            }
+        }
+    }
+}
+
 fn register_workspace_session_observers(
     engine: &Arc<MacOsEngine<LiveMacOsDriver>>,
     focused_monitor_id: &Arc<Mutex<Option<String>>>,
+    session: &Arc<SessionConditions>,
 ) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
     let mut tokens = Vec::new();
     let ws_nc = NSWorkspace::sharedWorkspace().notificationCenter();
@@ -1515,37 +1579,18 @@ fn register_workspace_session_observers(
             NSWorkspaceSessionDidBecomeActiveNotification,
         )
     };
-    for (name, is_sleep) in [(sleep_n, true), (resign_n, false)] {
+    for (name, condition, active) in [
+        (sleep_n, SessionCondition::DisplayAsleep, true),
+        (wake_n, SessionCondition::DisplayAsleep, false),
+        (resign_n, SessionCondition::Inactive, true),
+        (become_n, SessionCondition::Inactive, false),
+    ] {
         let eng_ref = Arc::clone(engine);
         let mon_ref = Arc::clone(focused_monitor_id);
+        let session = Arc::clone(session);
         let block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if is_sleep {
-                    set_secure_input_display_asleep_on_main(true, &mon_ref);
-                } else {
-                    set_secure_input_screen_locked_on_main(true, &mon_ref);
-                }
-                eng_ref.on_session_locked();
-            }));
-        });
-        // SAFETY: Static AppKit notification name; token stored for removal (`H2`).
-        let tok = unsafe {
-            ws_nc.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
-        };
-        tokens.push(tok);
-    }
-
-    for (name, is_wake) in [(wake_n, true), (become_n, false)] {
-        let eng_ref = Arc::clone(engine);
-        let mon_ref = Arc::clone(focused_monitor_id);
-        let block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if is_wake {
-                    set_secure_input_display_asleep_on_main(false, &mon_ref);
-                } else {
-                    set_secure_input_screen_locked_on_main(false, &mon_ref);
-                }
-                eng_ref.on_session_unlocked();
+                session.notify(condition, active, &eng_ref, &mon_ref);
             }));
         });
         // SAFETY: Static AppKit notification name; token stored for removal (`H2`).
@@ -1560,35 +1605,23 @@ fn register_workspace_session_observers(
 fn register_distributed_screen_lock_observers(
     engine: &Arc<MacOsEngine<LiveMacOsDriver>>,
     focused_monitor_id: &Arc<Mutex<Option<String>>>,
+    session: &Arc<SessionConditions>,
 ) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
     let dist_nc = NSDistributedNotificationCenter::defaultCenter();
     let mut tokens = Vec::with_capacity(2);
-    {
+    for (name, locked) in [
+        ("com.apple.screenIsLocked", true),
+        ("com.apple.screenIsUnlocked", false),
+    ] {
         let eng_ref = Arc::clone(engine);
         let mon_ref = Arc::clone(focused_monitor_id);
+        let session = Arc::clone(session);
         let block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                set_secure_input_screen_locked_on_main(true, &mon_ref);
-                eng_ref.on_session_locked();
+                session.notify(SessionCondition::ScreenLocked, locked, &eng_ref, &mon_ref);
             }));
         });
-        let name = NSString::from_str("com.apple.screenIsLocked");
-        // SAFETY: Distributed notification registration; token stored for removal (`H2`).
-        let tok = unsafe {
-            dist_nc.addObserverForName_object_queue_usingBlock(Some(&name), None, None, &block)
-        };
-        tokens.push(tok);
-    }
-    {
-        let eng_ref = Arc::clone(engine);
-        let mon_ref = Arc::clone(focused_monitor_id);
-        let block = RcBlock::new(move |_notif: NonNull<NSNotification>| {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                set_secure_input_screen_locked_on_main(false, &mon_ref);
-                eng_ref.on_session_unlocked();
-            }));
-        });
-        let name = NSString::from_str("com.apple.screenIsUnlocked");
+        let name = NSString::from_str(name);
         // SAFETY: Distributed notification registration; token stored for removal (`H2`).
         let tok = unsafe {
             dist_nc.addObserverForName_object_queue_usingBlock(Some(&name), None, None, &block)
@@ -1636,6 +1669,29 @@ mod tests {
     fn live_recover_macos_windows_from_wal_accepts_empty_entries_without_tcc() {
         let res = recover_macos_windows_from_wal(&[], &[], Duration::from_millis(10));
         assert_eq!(res, Ok(MacOsRecoveryOutcome::default()));
+    }
+
+    #[test]
+    fn display_wake_and_session_activation_cannot_unlock_a_locked_screen() {
+        use SessionCondition::{DisplayAsleep, Inactive, ScreenLocked};
+        use SessionTransition::{Lock, Unchanged, Unlock};
+        let session = SessionConditions::default();
+        assert_eq!(session.update(DisplayAsleep, false), Unchanged);
+        assert_eq!(session.update(ScreenLocked, true), Lock);
+        assert_eq!(session.update(DisplayAsleep, true), Lock);
+        assert_eq!(session.update(DisplayAsleep, false), Unchanged);
+        assert_eq!(session.update(Inactive, false), Unchanged);
+        assert!(session.screen_locked());
+        assert_eq!(session.update(ScreenLocked, false), Unlock);
+
+        assert_eq!(session.update(DisplayAsleep, true), Lock);
+        assert_eq!(session.update(Inactive, true), Lock);
+        assert_eq!(session.update(ScreenLocked, true), Lock);
+        assert_eq!(session.update(ScreenLocked, false), Unchanged);
+        assert!(session.screen_locked());
+        assert_eq!(session.update(Inactive, false), Unchanged);
+        assert!(!session.screen_locked());
+        assert_eq!(session.update(DisplayAsleep, false), Unlock);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use aero_platform::backend::{TrayRuleEdit, TrayRuleFeedback, TrayRuleStatus};
 use aero_platform::mock::MockPlatformBackend;
 use std::error::Error;
 
-const CONFIG: &str = "config-version = 2\npersistent-workspaces = ['1', '2']\n";
+pub(super) const CONFIG: &str = "config-version = 2\npersistent-workspaces = ['1', '2']\n";
 const APP: &str = "org.example.Browser";
 
 fn fixture(path: &Path) -> (BrainConfig, Arc<MockPlatformBackend>, Arc<PlanCoordinator>) {
@@ -147,7 +147,7 @@ async fn wait_for(
     .await
 }
 
-fn setup(path: &Path) -> Result<(DaemonBrain, TrayRuleEdit), Box<dyn Error>> {
+pub(super) fn setup(path: &Path) -> Result<(DaemonBrain, TrayRuleEdit), Box<dyn Error>> {
     let (cfg, backend, coord) = fixture(path);
     let mut brain = DaemonBrain::new(cfg, backend, coord, SubscriberHub::new(), SimInstant(0));
     brain.settings_editor = Some(Editor::capture().0);
@@ -157,7 +157,7 @@ fn setup(path: &Path) -> Result<(DaemonBrain, TrayRuleEdit), Box<dyn Error>> {
     Ok((brain, edit))
 }
 
-fn submit(brain: &mut DaemonBrain, edit: &TrayRuleEdit) {
+pub(super) fn submit(brain: &mut DaemonBrain, edit: &TrayRuleEdit) {
     brain.push_platform_event(action(TrayAction::EditAppRule(edit.clone())));
     brain.drain_all(SimInstant(20));
 }
@@ -495,6 +495,7 @@ fn invalidation_after_dispatch_stops_real_guarded_replace() -> Result<(), Box<dy
     std::fs::write(&path, CONFIG)?;
     for case in [
         "lock",
+        "queued lock",
         "shutdown",
         "destroy",
         "move",
@@ -506,6 +507,9 @@ fn invalidation_after_dispatch_stops_real_guarded_replace() -> Result<(), Box<dy
         let job = brain.take_rule_write().ok_or("missing write")?;
         match case {
             "lock" => brain.handle_session_locked(SimInstant(25)),
+            "queued lock" => {
+                brain.push_platform_event(PlatformEvent::SessionLocked { at: SimInstant(25) });
+            }
             "shutdown" => brain.handle_shutdown_requested(),
             "destroy" => {
                 brain.push_platform_event(PlatformEvent::WindowDestroyed {

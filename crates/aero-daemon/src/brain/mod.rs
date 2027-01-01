@@ -1622,8 +1622,22 @@ impl DaemonBrain {
         out
     }
 
+    fn push_observed_platform_event(&mut self, event: PlatformEvent, epoch: u64) {
+        if matches!(event, PlatformEvent::SessionUnlocked { .. }) {
+            self.inline.unlocked_epoch = epoch;
+        }
+        self.push_platform_event(event);
+    }
+
     /// Pushes an incoming [`PlatformEvent`] into its proper scheduling lane (`TDD.md §6.2.1`).
     pub fn push_platform_event(&mut self, event: PlatformEvent) {
+        // Direct (non-actor) intake must revoke before the scheduling lanes drain too.
+        if self.profile == TargetProfile::MacOs
+            && matches!(event, PlatformEvent::SessionLocked { .. })
+        {
+            self.inline.locked = true;
+            self.inline.cancel();
+        }
         if let Some(probe) = &mut self.loaded {
             probe.observe_intake(&event);
         }
@@ -4560,7 +4574,7 @@ impl DaemonBrain {
         if self.read_only_daemon
             || self.world.is_lock_frozen()
             || self.is_shutdown_requested()
-            || self.inline.locked
+            || (self.profile == TargetProfile::MacOs && self.inline.is_locked())
             || self.inline.busy()
         {
             return None;
