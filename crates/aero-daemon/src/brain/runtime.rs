@@ -59,6 +59,11 @@ enum ActorMsg {
         result: Result<LoadedConfigSource, String>,
     },
     TriggerManualWatcherReload,
+    SettingsClosed,
+    RuleWriteCompleted {
+        job: Arc<super::inline::RuleWrite>,
+        result: Result<[u8; 32], String>,
+    },
     SetHotkeysSuspended(bool),
     RunAfterStartup,
     StopWithoutRestore,
@@ -193,6 +198,7 @@ impl DaemonHandle {
                     .contains(aero_platform::BackendCapabilities::TRAY_ICON));
         let reload_tx = tx.downgrade();
         let suspend_tx = tx.downgrade();
+        let closed_tx = (cfg.profile == aero_config::TargetProfile::MacOs).then(|| tx.downgrade());
         let settings_editor = allow_settings
             .then(|| {
                 crate::desktop::Editor::start(
@@ -204,6 +210,12 @@ impl DaemonHandle {
                     move |suspended| {
                         if let Some(sender) = suspend_tx.upgrade() {
                             let _ = sender.blocking_send(ActorMsg::SetHotkeysSuspended(suspended));
+                        }
+                    },
+                    move || {
+                        if let Some(sender) = closed_tx.as_ref().and_then(mpsc::WeakSender::upgrade)
+                        {
+                            let _ = sender.blocking_send(ActorMsg::SettingsClosed);
                         }
                     },
                 )
@@ -524,6 +536,10 @@ async fn run_actor_loop(
                 match msg {
                     ActorMsg::PlatformEvent(ev) => {
                         let is_shutdown = matches!(ev, PlatformEvent::ShutdownRequested);
+                        if matches!(ev, PlatformEvent::TrayAction { action: aero_platform::TrayAction::ReloadConfig, .. })
+                            && brain.profile == aero_config::TargetProfile::MacOs && !brain.is_enabled() && can_reload_manual(&brain) {
+                            watcher.request_reload(ReloadSource::Manual, brain.explicit_config_path(), &plan_feedback_tx);
+                        }
                         brain.push_platform_event(ev);
                         brain.drain_all(now);
                         flush_outputs(&mut brain, &mut pending_replies, &coord_dispatcher, &plan_feedback_tx, &exec_dispatcher);
@@ -585,6 +601,12 @@ async fn run_actor_loop(
                     }
                     ActorMsg::TriggerManualWatcherReload => {
                         if can_reload_manual(&brain) {
+                            watcher.request_reload(ReloadSource::Manual, brain.explicit_config_path(), &plan_feedback_tx);
+                        }
+                    }
+                    ActorMsg::SettingsClosed => brain.sync_tray_state(),
+                    ActorMsg::RuleWriteCompleted { job, result } => {
+                        if brain.rule_write_completed(&job, result) && can_reload_manual(&brain) {
                             watcher.request_reload(ReloadSource::Manual, brain.explicit_config_path(), &plan_feedback_tx);
                         }
                     }
@@ -659,6 +681,7 @@ async fn run_actor_loop(
     }
     // Both autonomous shutdown and StopWithoutRestore reach this point.
     // Publish before receiver destruction releases stop_actor_without_restore.
+    brain.inline.cancel();
     brain.handoff_loaded();
     drop(coord_dispatcher);
     drop(watcher.active_handle);
@@ -786,6 +809,9 @@ fn maybe_apply_deferred_watcher_reload(
             exec_dispatcher,
             watcher,
         );
+        if source == ReloadSource::Manual {
+            brain.finish_rule_reload();
+        }
     }
 }
 
@@ -831,6 +857,14 @@ fn flush_outputs(
     plan_feedback_tx: &mpsc::Sender<ActorMsg>,
     exec_dispatcher: &ExecDispatcher,
 ) {
+    if let Some(job) = brain.take_rule_write() {
+        let tx = plan_feedback_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = std::panic::catch_unwind(|| job.save())
+                .unwrap_or_else(|_| Err("Could not save app rule.".into()));
+            let _ = tx.blocking_send(ActorMsg::RuleWriteCompleted { job, result });
+        });
+    }
     for completed in brain.take_completed_ipc() {
         if let Some(tx) = pending_replies.remove(&completed.request_id) {
             let _ = tx.send(completed.answer);

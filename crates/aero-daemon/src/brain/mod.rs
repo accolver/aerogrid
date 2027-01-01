@@ -13,6 +13,9 @@
 
 pub mod commands;
 pub mod format_eval;
+mod inline;
+#[cfg(test)]
+mod inline_tests;
 pub mod runtime;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -791,6 +794,7 @@ pub struct DaemonBrain {
     /// Last tray menu snapshot pushed to backend (dirty-diff avoids redundant main-thread updates, `M3`).
     pub(super) last_tray_state: Option<TrayMenuState>,
     pub(super) settings_editor: Option<crate::desktop::Editor>,
+    inline: inline::InlineEditor,
     pub(super) settings_window_handle: Option<PlatformWindowHandle>,
     /// Last EWMH desktop/workarea snapshot pushed to Linux X11 backend (dirty-diff avoids redundant
     /// root/window property churn, `H1`, `M4`).
@@ -952,6 +956,7 @@ impl DaemonBrain {
             last_left_mouse_up_at: None,
             last_tray_state: None,
             settings_editor: None,
+            inline: inline::InlineEditor::new(cfg.initial_config_hash),
             settings_window_handle: None,
             last_ewmh_desktops: None,
             plan_hidden_handles: BTreeMap::new(),
@@ -1373,6 +1378,7 @@ impl DaemonBrain {
         use aero_platform::backend::{MacTrayDetails, TrayApp};
         let mut details = MacTrayDetails::default();
         if self.profile == TargetProfile::MacOs {
+            self.populate_inline_details(&mut details);
             details.config_path.clone_from(&self.config_path);
             details.explicit = self.explicit_config_path.is_some();
             details.native_tabs = self.config.experimental_native_tabs;
@@ -1469,6 +1475,7 @@ impl DaemonBrain {
             TargetProfile::MacOs | TargetProfile::LinuxKde | TargetProfile::Windows
         ) {
             let mac = self.local_tray_details();
+            self.revalidate_rule_write(&mac);
             workspaces.sort_by_key(|name| !mac.by_workspace.contains_key(name));
             mac
         } else {
@@ -1912,6 +1919,9 @@ impl DaemonBrain {
                 .collect();
             self.world.unlock_and_prune_dead_tombstones(&live);
             self.lock_frozen_handles.clear();
+            if self.profile == TargetProfile::MacOs {
+                self.sync_tray_state();
+            }
             self.resume_after_refresh();
             self.sync_ewmh_desktops();
         }
@@ -2105,6 +2115,9 @@ impl DaemonBrain {
             self.world.unlock_and_prune_dead_tombstones(&live);
             self.lock_frozen_handles.clear();
             self.unlock_prune_deadline = None;
+            if self.profile == TargetProfile::MacOs {
+                self.sync_tray_state();
+            }
         }
     }
 
@@ -2659,6 +2672,7 @@ impl DaemonBrain {
     }
 
     fn handle_session_locked(&mut self, at: SimInstant) {
+        self.inline.cancel();
         self.advance_now(at);
         self.fence_x11_hides();
         if self.profile == TargetProfile::LinuxX11 && !self.sync_plan_execution {
@@ -2686,9 +2700,15 @@ impl DaemonBrain {
             .filter_map(aero_core::WindowNode::platform_handle)
             .collect();
         self.world.set_lock_frozen(true);
+        if self.profile == TargetProfile::MacOs {
+            self.inline.locked = true;
+            self.unlock_prune_deadline = None;
+            self.sync_tray_state();
+        }
     }
 
     fn handle_session_unlocked(&mut self, at: SimInstant) {
+        self.inline.locked = false;
         self.advance_now(at);
         if self.async_gnome() && !self.gnome_retries.locked {
             self.handle_session_locked(self.now);
@@ -3161,6 +3181,7 @@ impl DaemonBrain {
     }
 
     fn handle_shutdown_requested(&mut self) {
+        self.inline.cancel();
         self.shutdown_requested = true;
         self.pending_exec_jobs.clear();
         self.cancel_active_transaction("daemon shutting down");
@@ -4469,7 +4490,7 @@ impl DaemonBrain {
         }
     }
 
-    fn activate_settings(&self, request: ClientRequest, read_only: bool) -> ServerAnswer {
+    fn activate_settings(&mut self, request: ClientRequest, read_only: bool) -> ServerAnswer {
         if !read_only
             && request.stdin.is_empty()
             && request.window_id.into_option().is_none()
@@ -4482,6 +4503,9 @@ impl DaemonBrain {
             if pid > 0 {
                 self.backend
                     .activate_settings_window(pid, self.settings_window_handle);
+            }
+            if self.profile == TargetProfile::MacOs {
+                self.sync_tray_state();
             }
             ServerAnswer::ok("", &self.server_version_and_hash)
         } else {
@@ -4526,7 +4550,12 @@ impl DaemonBrain {
         open_app_rules: bool,
     ) -> Option<crate::desktop::Snapshot> {
         use crate::desktop::{AppInfo, Snapshot};
-        if self.read_only_daemon || self.world.is_lock_frozen() || self.is_shutdown_requested() {
+        if self.read_only_daemon
+            || self.world.is_lock_frozen()
+            || self.is_shutdown_requested()
+            || self.inline.locked
+            || self.inline.busy()
+        {
             return None;
         }
         let state = self.last_tray_state.as_ref();
@@ -4639,6 +4668,7 @@ impl DaemonBrain {
             }
             TrayAction::ExitModeToMain => self.urgent_exit_mode_to_main(),
             TrayAction::ToggleEnable => self.handle_tray_toggle_enable(),
+            TrayAction::EditAppRule(edit) => self.edit_app_rule(&edit),
             TrayAction::EditConfig | TrayAction::OpenAppRules | TrayAction::AppSettings(_) => {
                 let (selection, open_app_rules) = match action {
                     TrayAction::AppSettings(id) => (Some(id), true),
@@ -4653,6 +4683,9 @@ impl DaemonBrain {
                     if pid > 0 {
                         self.backend
                             .activate_settings_window(pid, self.settings_window_handle);
+                    }
+                    if self.profile == TargetProfile::MacOs {
+                        self.sync_tray_state();
                     }
                 }
             }
@@ -8541,7 +8574,7 @@ mod runtime_gaps_tests {
     use aero_config::{ParseOptions, parse_config_str};
     use aero_platform::{CoordSpace, mock::MockPlatformBackend};
 
-    fn test_monitor(id: &str, x: i32, width: i32) -> MonitorInfo {
+    pub(super) fn test_monitor(id: &str, x: i32, width: i32) -> MonitorInfo {
         MonitorInfo {
             id: id.to_owned(),
             name: id.to_owned(),
@@ -8641,7 +8674,7 @@ mod runtime_gaps_tests {
             at: SimInstant(10),
         });
         brain.drain_all(SimInstant(10));
-        let snap = requests
+        let (snap, _) = requests
             .try_recv()
             .unwrap_or_else(|e| panic!("expected OpenAppRules snapshot while enabled: {e}"));
         assert!(snap.open_app_rules);
@@ -8654,7 +8687,7 @@ mod runtime_gaps_tests {
             at: SimInstant(20),
         });
         brain.drain_all(SimInstant(20));
-        let paused_snap = requests
+        let (paused_snap, _) = requests
             .try_recv()
             .unwrap_or_else(|e| panic!("expected OpenAppRules snapshot while paused: {e}"));
         assert!(paused_snap.open_app_rules);

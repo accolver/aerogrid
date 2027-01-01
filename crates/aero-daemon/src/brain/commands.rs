@@ -1734,6 +1734,7 @@ impl DaemonBrain {
         let has_errors = !error_lines.is_empty();
 
         if !dry_run && parsed.allow_reload_config() {
+            self.inline.cancel();
             let new_cfg = parsed.active_config().clone();
             let monitors: Vec<_> = self
                 .world
@@ -1749,6 +1750,7 @@ impl DaemonBrain {
             self.config = new_cfg;
             self.config_path = loaded.active_path;
             self.last_loaded_config_hash = Some(loaded.content_hash);
+            self.inline.revision = Some(loaded.content_hash);
             if let Some(editor) = &self.settings_editor {
                 editor.accepted(loaded.content_hash);
             }

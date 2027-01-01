@@ -452,9 +452,14 @@ mod icon_tests {
     }
 }
 
+// Only the Brain issues requests. Each queued activation and the running session
+// retain a reservation, including startup before the child PID becomes available.
+type SettingsRequest = (Snapshot, Arc<()>);
+
 pub(crate) struct Editor {
     monitors: tokio::sync::watch::Sender<Arc<Vec<MonitorSnap>>>,
-    open: SyncSender<Snapshot>,
+    open: SyncSender<SettingsRequest>,
+    reservation: Arc<()>,
     pid: Arc<AtomicU32>,
     accepted: SyncSender<[u8; 32]>,
 }
@@ -465,13 +470,14 @@ impl Editor {
     }
 
     #[cfg(test)]
-    pub fn capture() -> (Self, Receiver<Snapshot>) {
+    pub fn capture() -> (Self, Receiver<SettingsRequest>) {
         let (open, requests) = mpsc::sync_channel(4);
         let (accepted, _) = mpsc::sync_channel(1);
         (
             Self {
                 monitors: tokio::sync::watch::channel(Arc::default()).0,
                 open,
+                reservation: Arc::default(),
                 pid: Arc::default(),
                 accepted,
             },
@@ -489,7 +495,13 @@ impl Editor {
 
     pub fn show(&self, snapshot: Snapshot) -> bool {
         self.update_monitors(snapshot.monitors.clone());
-        self.open.try_send(snapshot).is_ok()
+        self.open
+            .try_send((snapshot, Arc::clone(&self.reservation)))
+            .is_ok()
+    }
+
+    pub fn is_open(&self) -> bool {
+        Arc::strong_count(&self.reservation) > 1
     }
 
     pub fn update_monitors(&self, monitors: Vec<MonitorSnap>) {
@@ -503,6 +515,7 @@ impl Editor {
     pub fn start(
         reload: impl Fn() + Send + 'static,
         suspend_hotkeys: impl Fn(bool) + Send + 'static,
+        closed: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
         let (open, requests) = mpsc::sync_channel(4);
         let (accepted, hashes) = mpsc::sync_channel(8);
@@ -512,7 +525,7 @@ impl Editor {
         std::thread::Builder::new()
             .name("settings-host".into())
             .spawn(move || {
-                while let Ok(snapshot) = requests.recv() {
+                while let Ok((snapshot, reservation)) = requests.recv() {
                     if let Err(err) = session(
                         &snapshot,
                         &requests,
@@ -525,11 +538,14 @@ impl Editor {
                         eprintln!("Could not open AeroGrid Settings: {err}");
                     }
                     child_pid.store(0, Ordering::Release);
+                    drop(reservation);
+                    closed();
                 }
             })?;
         Ok(Self {
             monitors,
             open,
+            reservation: Arc::default(),
             pid,
             accepted,
         })
@@ -609,7 +625,7 @@ impl<F: Fn(bool)> Drop for RecordingGuard<'_, F> {
 
 fn session(
     initial: &Snapshot,
-    requests: &Receiver<Snapshot>,
+    requests: &Receiver<SettingsRequest>,
     hashes: &Receiver<[u8; 32]>,
     outputs: &mut tokio::sync::watch::Receiver<Arc<Vec<MonitorSnap>>>,
     pid: &AtomicU32,
@@ -692,7 +708,7 @@ fn session(
             return Ok(());
         }
         match requests.recv_timeout(Duration::from_millis(50)) {
-            Ok(next) => {
+            Ok((next, _reservation)) => {
                 if let Err(e) = publish(dir, &next) {
                     eprintln!("Could not activate AeroGrid Settings: {e}");
                 }

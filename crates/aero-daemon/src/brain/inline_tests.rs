@@ -1,0 +1,410 @@
+use super::*;
+use crate::desktop::Editor;
+use crate::wal::FaultWalWriter;
+use aero_platform::backend::{TrayRuleEdit, TrayRuleFeedback, TrayRuleStatus};
+use aero_platform::mock::MockPlatformBackend;
+use std::error::Error;
+
+const CONFIG: &str = "config-version = 2\npersistent-workspaces = ['1', '2']\n";
+const APP: &str = "org.example.Browser";
+
+fn fixture(path: &Path) -> (BrainConfig, Arc<MockPlatformBackend>, Arc<PlanCoordinator>) {
+    let parsed = aero_config::parse_config_str(
+        CONFIG,
+        &aero_config::ParseOptions {
+            active_profile: TargetProfile::MacOs,
+            ..Default::default()
+        },
+    );
+    assert!(parsed.allow_reload_config(), "{:?}", parsed.errors);
+    let backend = Arc::new(MockPlatformBackend::new(BackendCapabilities::TRAY_ICON));
+    let coord = Arc::new(PlanCoordinator::new(
+        backend.clone(),
+        Arc::new(FaultWalWriter::new()),
+        crate::PlanCoordinatorConfig::default(),
+    ));
+    let cfg = BrainConfig {
+        profile: TargetProfile::MacOs,
+        config: parsed.active_config().clone(),
+        explicit_config_path: Some(path.to_owned()),
+        config_path: Some(path.to_owned()),
+        initial_config_hash: Some(*blake3::hash(CONFIG.as_bytes()).as_bytes()),
+        monitors: vec![runtime_gaps_tests::test_monitor("one", 0, 1200)],
+        read_only: false,
+        server_version_and_hash: "test".into(),
+        sync_plan_execution: true,
+    };
+    (cfg, backend, coord)
+}
+
+fn window() -> PlatformEvent {
+    PlatformEvent::WindowCreated {
+        at: SimInstant(10),
+        info: WindowCreationInfo {
+            handle: PlatformWindowHandle(901),
+            pid: 901,
+            process_start_time: 1,
+            app_id: APP.into(),
+            app_name: "Browser".into(),
+            title: "Browser".into(),
+            frame: Rect::new(100, 100, 900, 700),
+            is_floating_default: false,
+            is_native_fullscreen: false,
+            is_minimized: false,
+            is_app_hidden: false,
+            is_xwayland: false,
+        },
+    }
+}
+
+fn gesture(menu: &TrayMenuState) -> Result<TrayRuleEdit, &'static str> {
+    let (origin, apps) = menu
+        .mac
+        .by_workspace
+        .first_key_value()
+        .ok_or("missing window")?;
+    Ok(TrayRuleEdit {
+        request_id: 1,
+        token: apps[0].token,
+        origin: origin.clone(),
+        revision: menu.mac.rule_revision.ok_or("missing accepted revision")?,
+        floating: true,
+        workspace: Some("2".into()),
+    })
+}
+
+fn action(action: TrayAction) -> PlatformEvent {
+    PlatformEvent::TrayAction {
+        action,
+        at: SimInstant(20),
+    }
+}
+
+#[tokio::test]
+async fn paused_edit_is_saved_and_confirmed_by_manual_reload() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, CONFIG)?;
+    let (cfg, backend, coord) = fixture(&path);
+    let handle = runtime::DaemonHandle::spawn(cfg, backend.clone(), coord, SubscriberHub::new());
+    handle.try_send_platform_event(window());
+    handle.try_send_platform_event(action(TrayAction::ToggleEnable));
+    let menu = wait_for(&backend, |menu| !menu.enabled).await?;
+    let edit = gesture(&menu)?;
+    handle.try_send_platform_event(action(TrayAction::EditAppRule(edit.clone())));
+    let done = wait_for(&backend, |menu| {
+        menu.mac
+            .rule_feedback
+            .as_ref()
+            .is_some_and(|f| f.status != TrayRuleStatus::Saving)
+    })
+    .await?;
+    assert_eq!(
+        done.mac.rule_feedback,
+        Some(TrayRuleFeedback {
+            request_id: edit.request_id,
+            token: edit.token,
+            status: TrayRuleStatus::Saved
+        })
+    );
+    assert!(!done.enabled);
+    let bytes = std::fs::read(&path)?;
+    assert_ne!(bytes, CONFIG.as_bytes());
+    assert_eq!(
+        done.mac.rule_revision,
+        Some(*blake3::hash(&bytes).as_bytes())
+    );
+    let app = &done.mac.by_workspace[&edit.origin][0];
+    assert_eq!(app.token, edit.token);
+    assert!(app.floating);
+    assert_eq!(app.workspace, edit.workspace);
+
+    // The recovery action offered after an unconfirmed save works while paused too.
+    std::fs::write(&path, CONFIG)?;
+    handle.try_send_platform_event(action(TrayAction::ReloadConfig));
+    let reset = wait_for(&backend, |m| m.mac.rule_revision == Some(edit.revision)).await?;
+    handle.stop_actor_without_restore().await;
+    assert!(!reset.enabled);
+    assert!(!reset.mac.by_workspace[&edit.origin][0].floating);
+    Ok(())
+}
+
+async fn wait_for(
+    backend: &MockPlatformBackend,
+    predicate: impl Fn(&TrayMenuState) -> bool,
+) -> Result<TrayMenuState, tokio::time::error::Elapsed> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(menu) = backend.last_tray_state().filter(&predicate) {
+                return menu;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+}
+
+fn setup(path: &Path) -> Result<(DaemonBrain, TrayRuleEdit), Box<dyn Error>> {
+    let (cfg, backend, coord) = fixture(path);
+    let mut brain = DaemonBrain::new(cfg, backend, coord, SubscriberHub::new(), SimInstant(0));
+    brain.settings_editor = Some(Editor::capture().0);
+    brain.push_platform_event(window());
+    brain.drain_all(SimInstant(10));
+    let edit = gesture(brain.last_tray_state.as_ref().ok_or("missing menu")?)?;
+    Ok((brain, edit))
+}
+
+fn submit(brain: &mut DaemonBrain, edit: &TrayRuleEdit) {
+    brain.push_platform_event(action(TrayAction::EditAppRule(edit.clone())));
+    brain.drain_all(SimInstant(20));
+}
+
+#[test]
+fn rejects_stale_or_unauthorized_gestures() -> Result<(), Box<dyn Error>> {
+    for case in [
+        "token",
+        "origin",
+        "destination",
+        "revision",
+        "path",
+        "profile",
+        "read-only",
+        "locked",
+        "shutdown",
+        "id",
+    ] {
+        let (mut brain, mut edit) = setup(Path::new("config.toml"))?;
+        match case {
+            "token" => edit.token += 1,
+            "origin" => edit.origin = "wrong".into(),
+            "destination" => edit.workspace = Some("missing".into()),
+            "revision" => edit.revision[0] ^= 1,
+            "path" => brain.config_path = None,
+            "profile" => brain.profile = TargetProfile::LinuxKde,
+            "read-only" => brain.read_only_daemon = true,
+            "locked" => {
+                brain.handle_session_locked(SimInstant(15));
+                brain.auto_unlock_on_live_activity();
+            }
+            "shutdown" => brain.handle_shutdown_requested(),
+            "id" => {
+                brain
+                    .last_tray_state
+                    .as_mut()
+                    .ok_or("missing menu")?
+                    .mac
+                    .by_workspace
+                    .get_mut(&edit.origin)
+                    .ok_or("missing origin")?[0]
+                    .id = "wrong".into();
+            }
+            _ => unreachable!(),
+        }
+        submit(&mut brain, &edit);
+        assert!(brain.take_rule_write().is_none(), "{case}");
+        if case != "profile" {
+            let menu = brain.last_tray_state.as_ref().ok_or("missing menu")?;
+            let f = menu.mac.rule_feedback.as_ref().ok_or("missing failure")?;
+            assert_eq!((f.token, f.request_id), (edit.token, edit.request_id));
+            assert!(matches!(f.status, TrayRuleStatus::Failed(_)), "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn settings_startup_and_pending_writes_are_mutually_exclusive() -> Result<(), Box<dyn Error>> {
+    let (mut brain, mut edit) = setup(Path::new("config.toml"))?;
+    let (editor, requests) = Editor::capture();
+    brain.settings_editor = Some(editor);
+    brain.handle_tray_action(TrayAction::EditConfig);
+    assert!(
+        brain
+            .last_tray_state
+            .as_ref()
+            .is_some_and(|s| s.mac.settings_open)
+    );
+    submit(&mut brain, &edit);
+    assert!(brain.take_rule_write().is_none());
+    let active = requests.try_recv()?;
+    edit.request_id += 1;
+    submit(&mut brain, &edit);
+    assert!(brain.take_rule_write().is_none());
+    drop(active);
+    brain.sync_tray_state();
+    edit.request_id += 1;
+    submit(&mut brain, &edit);
+    let job = brain.take_rule_write().ok_or("missing write")?;
+    brain.handle_tray_action(TrayAction::EditConfig);
+    assert!(requests.try_recv().is_err());
+    edit.request_id += 1;
+    submit(&mut brain, &edit);
+    assert!(brain.take_rule_write().is_none());
+    assert!(!brain.rule_write_completed(&job, Err("write failed".into())));
+    submit(&mut brain, &edit);
+    assert!(brain.take_rule_write().is_none(), "duplicate request");
+    brain.handle_tray_action(TrayAction::EditConfig);
+    assert!(requests.try_recv().is_ok());
+    Ok(())
+}
+
+#[test]
+fn invalidation_after_dispatch_stops_real_guarded_replace() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, CONFIG)?;
+    for case in [
+        "lock",
+        "shutdown",
+        "destroy",
+        "move",
+        "reload",
+        "actor dropped",
+    ] {
+        let (mut brain, edit) = setup(&path)?;
+        submit(&mut brain, &edit);
+        let job = brain.take_rule_write().ok_or("missing write")?;
+        match case {
+            "lock" => brain.handle_session_locked(SimInstant(25)),
+            "shutdown" => brain.handle_shutdown_requested(),
+            "destroy" => {
+                brain.push_platform_event(PlatformEvent::WindowDestroyed {
+                    handle: PlatformWindowHandle(901),
+                    at: SimInstant(25),
+                });
+                brain.drain_all(SimInstant(25));
+            }
+            "move" => {
+                let dest = if edit.origin == "1" { "2" } else { "1" };
+                let args = vec![
+                    "move-node-to-workspace".into(),
+                    "--window-id".into(),
+                    edit.token.to_string(),
+                    dest.into(),
+                ];
+                brain.submit_ipc_request(
+                    1,
+                    ClientRequest::new(args, String::new(), None, None),
+                    false,
+                    SimInstant(25),
+                );
+                brain.drain_all(SimInstant(25));
+                assert_eq!(brain.take_completed_ipc()[0].answer.exit_code, 0);
+            }
+            "reload" => {
+                let loaded = crate::config_discovery::load_config_source_blocking(Some(&path))?;
+                assert_eq!(
+                    brain.apply_background_config_reload(loaded, true).exit_code,
+                    0
+                );
+            }
+            "actor dropped" => drop(brain),
+            _ => unreachable!(),
+        }
+        assert!(job.save().is_err(), "{case}");
+        assert_eq!(std::fs::read_to_string(&path)?, CONFIG, "{case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn save_requires_the_accepted_path_and_hash_in_either_completion_order()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("config.toml");
+    for case in ["watcher first", "wrong path", "wrong hash", "read failed"] {
+        std::fs::write(&path, CONFIG)?;
+        let (mut brain, edit) = setup(&path)?;
+        submit(&mut brain, &edit);
+        let job = brain.take_rule_write().ok_or("missing write")?;
+        let hash = job.save()?;
+        let mut loaded = crate::config_discovery::load_config_source_blocking(Some(&path))?;
+        assert_eq!(loaded.content_hash, hash);
+        if case == "watcher first" {
+            assert_eq!(
+                brain
+                    .apply_background_config_reload(loaded, false)
+                    .exit_code,
+                0
+            );
+            assert!(brain.rule_write_completed(&job, Ok(hash)));
+        } else {
+            assert!(brain.rule_write_completed(&job, Ok(hash)));
+            assert!(brain.inline.busy());
+            assert!(!brain.rule_write_completed(&job, Err("late completion".into())));
+            if case != "read failed" {
+                if case == "wrong path" {
+                    loaded.active_path = Some(dir.path().join("another.toml"));
+                } else {
+                    loaded.raw_toml.push_str("\n# competing save\n");
+                    loaded.content_hash = *blake3::hash(loaded.raw_toml.as_bytes()).as_bytes();
+                }
+                assert_eq!(
+                    brain.apply_background_config_reload(loaded, true).exit_code,
+                    0
+                );
+            }
+            brain.finish_rule_reload();
+        }
+        assert!(!brain.inline.busy());
+        brain.sync_tray_state();
+        let feedback = brain
+            .last_tray_state
+            .as_ref()
+            .and_then(|m| m.mac.rule_feedback.as_ref())
+            .ok_or("missing receipt")?;
+        assert_eq!(feedback.token, edit.token);
+        assert_eq!(feedback.request_id, edit.request_id);
+        assert_eq!(
+            feedback.status,
+            if case == "watcher first" {
+                TrayRuleStatus::Saved
+            } else {
+                TrayRuleStatus::Unconfirmed
+            },
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_pause_keeps_editor_revision_and_changed_file_is_not_overwritten()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, CONFIG)?;
+    let (mut brain, edit) = setup(&path)?;
+    brain.submit_ipc_request(
+        1,
+        ClientRequest::new(
+            vec!["enable".into(), "off".into()],
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        SimInstant(12),
+    );
+    brain.drain_all(SimInstant(12));
+    assert_eq!(brain.take_completed_ipc()[0].answer.exit_code, 0);
+    assert!(!brain.is_enabled());
+    assert_eq!(brain.last_loaded_config_hash(), None);
+    assert_eq!(
+        gesture(brain.last_tray_state.as_ref().ok_or("missing menu")?)?,
+        edit
+    );
+    submit(&mut brain, &edit);
+    let job = brain.take_rule_write().ok_or("missing write")?;
+    let changed = format!("{CONFIG}# changed outside the daemon\n");
+    std::fs::write(&path, &changed)?;
+    assert!(!brain.rule_write_completed(&job, job.save()));
+    let menu = brain.last_tray_state.as_ref().ok_or("missing menu")?;
+    assert!(matches!(
+        menu.mac.rule_feedback.as_ref().map(|f| &f.status),
+        Some(TrayRuleStatus::Failed(_))
+    ));
+    assert!(!menu.mac.by_workspace[&edit.origin][0].floating);
+    assert_eq!(std::fs::read_to_string(&path)?, changed);
+    Ok(())
+}

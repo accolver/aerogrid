@@ -1,0 +1,250 @@
+//! Local-only macOS gestures. The Brain owns admission and revocation; the blocking
+//! writer can only consume a permit for the immutable request it received.
+use super::{DaemonBrain, TargetProfile};
+use aero_platform::backend::{
+    MacTrayDetails, OneShotPermit, TrayApp, TrayRuleEdit, TrayRuleFeedback, TrayRuleStatus,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub(super) struct RuleWrite {
+    edit: TrayRuleEdit,
+    id: String,
+    pid: u32,
+    generation: u64,
+    path: PathBuf,
+    explicit: bool,
+    native_tabs: bool,
+    permit: OneShotPermit,
+}
+
+impl RuleWrite {
+    pub(super) fn save(&self) -> Result<[u8; 32], String> {
+        crate::app_rules::save_inline(
+            Some(&self.path),
+            self.explicit,
+            self.native_tabs,
+            &self.id,
+            &self.edit,
+            || self.permit.claim(),
+        )
+    }
+}
+
+enum Phase {
+    Queued,
+    Writing,
+    Confirming([u8; 32]),
+}
+
+struct Pending {
+    job: Arc<RuleWrite>,
+    phase: Phase,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.job.permit.cancel();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct InlineEditor {
+    // Unlike the watcher's race detector, the accepted revision survives pause.
+    pub(super) revision: Option<[u8; 32]>,
+    // IPC activity can thaw the world but cannot unlock a user session.
+    pub(super) locked: bool,
+    last_request: u64,
+    pending: Option<Pending>,
+    feedback: Option<TrayRuleFeedback>,
+}
+
+impl InlineEditor {
+    pub(super) fn new(revision: Option<[u8; 32]>) -> Self {
+        Self {
+            revision,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn cancel(&self) {
+        if let Some(pending) = &self.pending {
+            pending.job.permit.cancel();
+        }
+    }
+
+    fn report(&mut self, edit: &TrayRuleEdit, status: TrayRuleStatus) {
+        self.feedback = Some(TrayRuleFeedback {
+            request_id: edit.request_id,
+            token: edit.token,
+            status,
+        });
+    }
+}
+
+fn representative<'a>(mac: &'a MacTrayDetails, edit: &TrayRuleEdit) -> Option<&'a TrayApp> {
+    mac.by_workspace
+        .get(&edit.origin)?
+        .iter()
+        .find(|app| app.token != 0 && app.token == edit.token && !app.id.trim().is_empty())
+}
+
+impl DaemonBrain {
+    pub(super) fn populate_inline_details(&self, mac: &mut MacTrayDetails) {
+        mac.locked = self.inline.locked || self.world.is_lock_frozen() || self.shutdown_requested;
+        mac.settings_open = self
+            .settings_editor
+            .as_ref()
+            .is_some_and(crate::desktop::Editor::is_open);
+        mac.rule_revision = self.config_path.as_ref().and(self.inline.revision);
+        mac.rule_feedback.clone_from(&self.inline.feedback);
+    }
+
+    fn may_edit(&self, mac: &MacTrayDetails, edit: &TrayRuleEdit) -> bool {
+        self.profile == TargetProfile::MacOs
+            && !self.read_only_daemon
+            && !mac.locked
+            && !mac.settings_open
+            && mac.rule_revision == Some(edit.revision)
+            && edit.workspace.as_ref().is_none_or(|name| {
+                self.world
+                    .workspaces()
+                    .values()
+                    .any(|ws| ws.name.as_str() == name)
+            })
+    }
+
+    fn authorize_rule_write(&self, edit: &TrayRuleEdit) -> Result<RuleWrite, &'static str> {
+        let stale = "App or configuration changed. Reopen the menu.";
+        if self.inline.busy() {
+            return Err("Another app rule is saving.");
+        }
+        let previous = self.last_tray_state.as_ref().ok_or(stale)?;
+        let mac = self.local_tray_details();
+        if mac.settings_open {
+            return Err("Close Settings to edit here.");
+        }
+        let path = self
+            .config_path
+            .as_ref()
+            .ok_or("Create a configuration in Settings first.")?;
+        let app = representative(&mac, edit).ok_or(stale)?;
+        if !self.may_edit(&mac, edit)
+            || previous.mac.config_path != mac.config_path
+            || previous.mac.rule_revision != mac.rule_revision
+            || !representative(&previous.mac, edit)
+                .is_some_and(|old| old.id == app.id && old.pid == app.pid)
+        {
+            return Err(stale);
+        }
+        Ok(RuleWrite {
+            edit: edit.clone(),
+            id: app.id.clone(),
+            pid: app.pid,
+            generation: self.config_generation,
+            path: path.clone(),
+            explicit: mac.explicit,
+            native_tabs: mac.native_tabs,
+            permit: OneShotPermit::default(),
+        })
+    }
+
+    pub(super) fn edit_app_rule(&mut self, edit: &TrayRuleEdit) {
+        if self.profile != TargetProfile::MacOs || edit.request_id <= self.inline.last_request {
+            return;
+        }
+        self.inline.last_request = edit.request_id;
+        let status = match self.authorize_rule_write(edit) {
+            Ok(job) => {
+                self.inline.pending = Some(Pending {
+                    job: Arc::new(job),
+                    phase: Phase::Queued,
+                });
+                TrayRuleStatus::Saving
+            }
+            Err(message) => TrayRuleStatus::Failed(message.into()),
+        };
+        self.inline.report(edit, status);
+        self.sync_tray_state();
+    }
+
+    pub(super) fn revalidate_rule_write(&self, mac: &MacTrayDetails) {
+        let Some(pending) = &self.inline.pending else {
+            return;
+        };
+        let job = &pending.job;
+        if self.config_generation != job.generation
+            || mac.config_path.as_ref() != Some(&job.path)
+            || !self.may_edit(mac, &job.edit)
+            || !representative(mac, &job.edit)
+                .is_some_and(|app| app.id == job.id && app.pid == job.pid)
+        {
+            job.permit.cancel();
+        }
+    }
+
+    pub(super) fn take_rule_write(&mut self) -> Option<Arc<RuleWrite>> {
+        let pending = self.inline.pending.as_mut()?;
+        if !matches!(pending.phase, Phase::Queued) {
+            return None;
+        }
+        pending.phase = Phase::Writing;
+        Some(Arc::clone(&pending.job))
+    }
+
+    /// True requests a manual reload, never gated by pause or auto-reload.
+    pub(super) fn rule_write_completed(
+        &mut self,
+        job: &Arc<RuleWrite>,
+        result: Result<[u8; 32], String>,
+    ) -> bool {
+        let Some(pending) = self.inline.pending.as_mut() else {
+            return false;
+        };
+        if !Arc::ptr_eq(&pending.job, job) || !matches!(pending.phase, Phase::Writing) {
+            return false;
+        }
+        match result {
+            Ok(hash) => {
+                pending.phase = Phase::Confirming(hash);
+                // A filesystem watcher may have applied the exact save first.
+                if self.config_path.as_ref() == Some(&job.path)
+                    && self.inline.revision == Some(hash)
+                {
+                    self.finish_rule_reload();
+                }
+                true
+            }
+            Err(message) => {
+                self.inline.pending = None;
+                self.inline
+                    .report(&job.edit, TrayRuleStatus::Failed(message));
+                self.sync_tray_state();
+                false
+            }
+        }
+    }
+
+    pub(super) fn finish_rule_reload(&mut self) {
+        let Some(pending) = &self.inline.pending else {
+            return;
+        };
+        let Phase::Confirming(hash) = pending.phase else {
+            return;
+        };
+        let job = Arc::clone(&pending.job);
+        let status =
+            if self.config_path.as_ref() == Some(&job.path) && self.inline.revision == Some(hash) {
+                TrayRuleStatus::Saved
+            } else {
+                TrayRuleStatus::Unconfirmed
+            };
+        self.inline.pending = None;
+        self.inline.report(&job.edit, status);
+        self.sync_tray_state();
+    }
+}
