@@ -1084,7 +1084,7 @@ mod tests {
         let mut state = state(2);
         let mut model = Model::default();
         select(&mut model, &state, 0);
-        let stale = toggle(&model, &state);
+        let old_toggle = toggle(&model, &state);
         state.mac.platform_specific_rules.insert(1);
         model.reconcile(&state);
         assert!(matches!(
@@ -1101,7 +1101,7 @@ mod tests {
             &state,
             "Platform-specific rule. Edit in Settings."
         ));
-        assert_eq!(model.activate(stale, &state), Effect::Render);
+        assert_eq!(model.activate(old_toggle, &state), Effect::Render);
         select(&mut model, &state, 1);
         assert!(matches!(toggle(&model, &state), Action::Toggle(_)));
     }

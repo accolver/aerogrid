@@ -120,6 +120,19 @@ fn assert_hit(control: &NSControl) -> Result<(), String> {
     Ok(())
 }
 
+fn wait_for_status(button: &NSControl) -> Result<(), String> {
+    wait("visible status item", || {
+        let window = button.window()?;
+        let frame = window.frame();
+        let screen = window.screen()?.frame();
+        (window.isVisible()
+            && button.visibleRect().size.width > 0.
+            && frame.origin.y >= screen.origin.y
+            && frame.origin.x >= screen.origin.x)
+            .then_some(())
+    })
+}
+
 fn click(control: &NSControl) {
     // SAFETY: Main thread. Live native controls owned by this fixture have valid
     // target/action pairs. No outstanding borrows; nil sender is permitted.
@@ -199,16 +212,7 @@ pub fn run() -> Result<(), String> {
         application.setAppearance(Some(&appearance));
         let mut state = fixture();
         tray.update_state(mtm, state.clone());
-        wait("visible status item", || {
-            let window = button.window()?;
-            let frame = window.frame();
-            let screen = window.screen()?.frame();
-            (window.isVisible()
-                && button.visibleRect().size.width > 0.
-                && frame.origin.y >= screen.origin.y
-                && frame.origin.x >= screen.origin.x)
-                .then_some(())
-        })?;
+        wait_for_status(&button)?;
         click(&button);
         let finder = control(&application, "Finder")?;
         assert!(gate.ticket().is_none());
