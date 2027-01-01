@@ -103,7 +103,9 @@ With no daemon running, the offline editor saves to disk.
   App rules override them and replace or remove them on edit. These can be
   combined and apply to future eligible windows, before custom window-detection
   callbacks. Launching a routed app switches to its destination; additional
-  windows do not trigger that switch. Use **Edit TOML** for custom callbacks.
+  windows do not trigger that switch. **Custom rules** shows window conditions,
+  actions, and platform filters. Select **View documentation** for an example
+  or open the configuration in **Edit TOML** to change the rules.
 
 For example, to label workspace `M` and open an app there floating:
 

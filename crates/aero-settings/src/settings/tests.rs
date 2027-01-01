@@ -428,6 +428,104 @@ fn autosave_debounces_gui_and_raw_edits_flushes_and_avoids_legacy_loop() -> Resu
 }
 
 #[test]
+fn custom_rules_open_the_current_draft_on_every_profile() -> Result<()> {
+    use eframe::egui::{Context, Event, PointerButton, Pos2, RawInput, Shape};
+
+    let dir = io(tempfile::tempdir())?;
+    let path = dir.path().join(".aerogrid.toml");
+    let original = "config-version = 2\n";
+    io(fs::write(&path, original))?;
+    for profile in [
+        TargetProfile::MacOs,
+        TargetProfile::LinuxX11,
+        TargetProfile::LinuxGnome,
+        TargetProfile::LinuxKde,
+        TargetProfile::Windows,
+    ] {
+        let mut editor = Settings::open(snapshot_for(path.clone(), profile), None)?;
+        editor.navigate("App rules");
+        let ctx = Context::default();
+        super::design::install(&ctx);
+        let render = |editor: &mut Settings, events| {
+            let input = RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    eframe::egui::vec2(720.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| editor.panel(ctx))
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    Shape::Text(text) => Some((
+                        text.galley.text().to_owned(),
+                        text.pos + text.galley.mesh_bounds.center().to_vec2(),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let click = |editor: &mut Settings, pos| {
+            render(editor, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                render(
+                    editor,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: eframe::egui::Modifiers::default(),
+                        },
+                    ],
+                );
+            }
+        };
+        render(&mut editor, vec![]);
+        let empty = render(&mut editor, vec![]);
+        let Some((_, open)) = empty.iter().find(|(t, _)| t == "Open configuration file") else {
+            panic!("missing configuration button");
+        };
+        click(&mut editor, *open);
+        assert_eq!(editor.raw.as_deref(), Some(original));
+        editor.navigate("App rules");
+        render(&mut editor, vec![]);
+        let Some((_, help)) = empty.iter().find(|(t, _)| t == "View documentation") else {
+            panic!("missing documentation link");
+        };
+        click(&mut editor, *help);
+        let guide = render(&mut editor, vec![]);
+        let Some((example, _)) = guide
+            .iter()
+            .find(|(t, _)| t.starts_with("[[on-window-detected]]"))
+        else {
+            panic!("missing TOML example");
+        };
+        let draft = format!("{original}# unsaved\n{example}\n");
+        let parsed = parse_config_str(&draft, &parse_options(&editor.snapshot));
+        assert_eq!(parsed.errors.len(), 0, "{:?}", parsed.errors);
+        editor.doc = draft
+            .parse()
+            .map_err(|e: toml_edit::TomlError| e.to_string())?;
+        let rows = render(&mut editor, vec![]);
+        for label in ["1 rule", "Title: Picture-in-Picture", "Floating"] {
+            assert!(rows.iter().any(|(t, _)| t == label), "{label}");
+        }
+        let Some((_, edit)) = rows.iter().find(|(t, _)| t == "Edit configuration file") else {
+            panic!("missing configuration button");
+        };
+        click(&mut editor, *edit);
+        assert_eq!(editor.page, "Edit TOML");
+        assert_eq!(editor.raw.as_deref(), Some(draft.as_str()));
+        assert_eq!(io(fs::read_to_string(&path))?, original);
+    }
+    Ok(())
+}
+
+#[test]
 fn focus_app_opens_app_rules_and_highlights_both_unconfigured_and_configured_apps() -> Result<()> {
     let dir = io(tempfile::tempdir())?;
     let path = dir.path().join(".aerogrid.toml");
@@ -449,7 +547,7 @@ fn focus_app_opens_app_rules_and_highlights_both_unconfigured_and_configured_app
         super::design::install(&ctx);
         let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
             eframe::egui::CentralPanel::default().show(ctx, |ui| {
-                editor.rules.ui(ui, &mut editor.doc, &editor.snapshot, &[]);
+                assert!(!editor.rules.ui(ui, &mut editor.doc, &editor.snapshot));
             });
         });
         assert_eq!(editor.doc.to_string(), before);

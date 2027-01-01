@@ -48,7 +48,7 @@ fn callback_entries(item: &Item) -> Vec<Option<&dyn TableLike>> {
     }
 }
 
-fn parse_run_shell(item: &Item) -> Option<Shell<aero_cli_args::CmdArgs>> {
+pub(super) fn parse_run_shell(item: &Item) -> Option<Shell<aero_cli_args::CmdArgs>> {
     if let Some(raw) = item.as_str() {
         return match parse_shell_commands(raw, true, false) {
             ParsedCmd::Cmd(shell) => Some(shell),
@@ -202,37 +202,29 @@ pub(in crate::settings) fn callback_workspaces(item: &Item) -> Vec<String> {
     workspaces
 }
 
-pub(super) fn custom_callbacks_toml(doc: &DocumentMut, scope: &[&str]) -> Option<String> {
-    let callbacks = at(doc, scope)?.get("on-window-detected")?;
-    let unifiable: HashSet<usize> = unifiable_entries(callbacks)
-        .into_iter()
-        .map(|entry| entry.index)
-        .collect();
-    let mut cloned = callbacks.clone();
-    match &mut cloned {
-        Item::ArrayOfTables(arr) => {
-            for idx in (0..arr.len()).rev() {
-                if unifiable.contains(&idx) {
-                    arr.remove(idx);
-                }
-            }
-            if arr.is_empty() {
-                return None;
-            }
-        }
-        Item::Value(Value::Array(arr)) => {
-            for idx in (0..arr.len()).rev() {
-                if unifiable.contains(&idx) {
-                    arr.remove(idx);
-                }
-            }
-            if arr.is_empty() {
-                return None;
+#[derive(Default)]
+pub(super) struct Callbacks<'a> {
+    pub launch_ids: HashSet<&'a str>,
+    pub custom: Vec<(&'static [&'static str], Option<&'a dyn TableLike>)>,
+}
+
+// Use the writer's exact eligibility check, including rules pinned by callback order.
+pub(super) fn callbacks(doc: &DocumentMut) -> Callbacks<'_> {
+    let mut result = Callbacks::default();
+    for &scope in SCOPES {
+        let Some(item) = at(doc, scope).and_then(|t| t.get("on-window-detected")) else {
+            continue;
+        };
+        let mut launch = unifiable_entries(item).into_iter().peekable();
+        for (index, table) in callback_entries(item).into_iter().enumerate() {
+            if let Some(entry) = launch.next_if(|entry| entry.index == index) {
+                result.launch_ids.insert(entry.id);
+            } else {
+                result.custom.push((scope, table));
             }
         }
-        _ => return None,
     }
-    Some(cloned.to_string())
+    result
 }
 
 pub(super) fn ids(doc: &DocumentMut) -> Vec<&str> {
@@ -287,6 +279,19 @@ fn parent_layers(scope: &[&str]) -> Vec<&'static [&'static str]> {
         }
     }
     parents
+}
+
+pub(super) fn overridden(doc: &DocumentMut, scope: &[&str], table: &dyn TableLike) -> bool {
+    let Some((id, _, _)) = parse_simple_callback(table) else {
+        return false;
+    };
+    std::iter::once(scope)
+        .chain(parent_layers(scope))
+        .any(|layer| {
+            at(doc, layer)
+                .and_then(|t| t.get("app-launch"))
+                .is_some_and(|apps| apps.get(id).is_some())
+        })
 }
 
 fn rule_from_app_launch(item: &Item) -> Rule {
@@ -571,14 +576,21 @@ run = 'layout floating'
         );
 
         // Custom rules only show the two title-regex callbacks (zero duplication).
-        let Some(custom) = custom_callbacks_toml(&doc, &[]) else {
-            panic!("custom rules present");
-        };
-        assert!(!custom.contains("com.spotify.client"));
-        assert!(!custom.contains("com.todoist.mac.Todoist"));
-        assert!(!custom.contains("com.apple.finder"));
-        assert!(custom.contains("Popup"));
-        assert!(custom.contains("Meet"));
+        let groups = callbacks(&doc);
+        assert_eq!(groups.custom.len(), 2);
+        let titles: Vec<_> = groups
+            .custom
+            .iter()
+            .filter_map(|(_, table)| {
+                table
+                    .as_ref()?
+                    .get("if")?
+                    .get("window-title-regex-substring")?
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(titles, ["Popup", "Meet"]);
+        assert_eq!(groups.launch_ids.len(), 4);
 
         // Editing Spotify migrates it to [app-launch] and removes its callback.
         assert_eq!(
@@ -630,11 +642,16 @@ on-window-detected = [
         .parse()?;
         assert_eq!(ids(&doc), ["org.example.One"]);
         assert!(effective(&doc, TargetProfile::MacOs, "org.example.One").floating);
-        let Some(custom) = custom_callbacks_toml(&doc, &[]) else {
-            panic!("os-filtered rule stays custom");
-        };
-        assert!(custom.contains("org.example.Two"));
-        assert!(!custom.contains("org.example.One"));
+        let groups = callbacks(&doc);
+        assert_eq!(groups.custom.len(), 1);
+        assert_eq!(
+            groups.custom[0]
+                .1
+                .and_then(|t| t.get("if"))
+                .and_then(|m| m.get("app-id"))
+                .and_then(Item::as_str),
+            Some("org.example.Two")
+        );
 
         assert_eq!(
             write(&mut doc, "org.example.One", &Rule::default()),
@@ -728,12 +745,23 @@ run = 'layout floating'
         // Blocked has check-further-callbacks = false before a catch-all -> not unifiable.
         // Safe has check-further-callbacks = true -> unifiable!
         assert_eq!(ids(&doc), ["com.example.Safe"]);
-        let Some(custom) = custom_callbacks_toml(&doc, &[]) else {
-            panic!("blocked + catch-all stay custom");
-        };
-        assert!(custom.contains("com.example.Blocked"));
-        assert!(custom.contains("true"));
-        assert!(!custom.contains("com.example.Safe"));
+        let groups = callbacks(&doc);
+        assert_eq!(groups.custom.len(), 2);
+        assert_eq!(
+            groups.custom[0]
+                .1
+                .and_then(|t| t.get("if"))
+                .and_then(|m| m.get("app-id"))
+                .and_then(Item::as_str),
+            Some("com.example.Blocked")
+        );
+        assert_eq!(
+            groups.custom[1]
+                .1
+                .and_then(|t| t.get("if"))
+                .and_then(Item::as_str),
+            Some("true")
+        );
 
         // Clearing Blocked must NOT remove the non-unifiable callback.
         assert_eq!(

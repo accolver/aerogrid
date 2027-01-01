@@ -1094,7 +1094,9 @@ impl Settings {
                     let query = self.search.clone();
                     self.render_preferences(ui, "Search", &query);
                 } else if self.page == "App rules" {
-                    self.rules.ui(ui, &mut self.doc, &self.snapshot, &[]);
+                    if self.rules.ui(ui, &mut self.doc, &self.snapshot) {
+                        self.navigate("Edit TOML");
+                    }
                 } else if self.raw.is_some() {
                     let mut open_external = false;
                     ui.horizontal(|ui| {
