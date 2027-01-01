@@ -14,6 +14,7 @@ use super::{
 };
 
 const LABELS: &str = "workspace-labels";
+const DEFAULTS: &str = "workspace-default-monitor";
 const ASSIGNMENTS: &str = "workspace-to-monitor-force-assignment";
 
 pub(super) fn escape_regex_literal(s: &str) -> String {
@@ -177,7 +178,7 @@ fn destinations(doc: &DocumentMut, scope: &[&str]) -> Vec<String> {
             add(&id);
         }
     }
-    for key in [ASSIGNMENTS, LABELS] {
+    for key in [ASSIGNMENTS, LABELS, DEFAULTS] {
         for id in entries(doc, scope, key).keys() {
             add(id);
         }
@@ -308,9 +309,9 @@ fn table_line(ui: &mut egui::Ui, header: bool) -> [egui::Rect; 4] {
     }
     let stops = [
         14.,
-        r.width() * 0.14,
-        r.width() * 0.365,
-        r.width() * 0.71,
+        r.width() * 0.235,
+        r.width() * 0.39,
+        r.width() * 0.68,
         r.width() - 2.,
     ];
     std::array::from_fn(|i| {
@@ -354,15 +355,78 @@ fn label_input(ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id, label: &mut St
     changed
 }
 
+fn default_screen(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    id: &str,
+    current: &str,
+    pinned: bool,
+    monitors: &[MonitorSnap],
+) -> Option<String> {
+    let unique = |output: &str| {
+        let mut matches = monitors
+            .iter()
+            .filter(|m| m.output_id.as_deref() == Some(output));
+        matches.next().filter(|_| matches.next().is_none())
+    };
+    let label = if pinned {
+        "Pinned".to_owned()
+    } else if current.is_empty() {
+        "Automatic".to_owned()
+    } else {
+        unique(current).map_or_else(|| format!("Disconnected · {current}"), monitor_option_label)
+    };
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let mut selected = current.to_owned();
+    child
+        .add_enabled_ui(!pinned, |ui| {
+            egui::ComboBox::from_id_salt(("default screen", id))
+                .width(rect.width())
+                .truncate()
+                .selected_text(&label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut selected, String::new(), "Automatic");
+                    for mon in monitors {
+                        let Some(output) = mon.output_id.as_ref().filter(|s| unique(s).is_some())
+                        else {
+                            ui.add_enabled(
+                                false,
+                                egui::Label::new(format!(
+                                    "{} · unavailable",
+                                    monitor_option_label(mon)
+                                )),
+                            );
+                            continue;
+                        };
+                        ui.selectable_value(
+                            &mut selected,
+                            output.clone(),
+                            monitor_option_label(mon),
+                        )
+                        .on_hover_text(output);
+                    }
+                })
+                .response
+                .on_hover_text(format!("Default screen for {id}: {label}"));
+        })
+        .response
+        .on_disabled_hover_text("Remove the pin under Display assignments to choose a default.");
+    (selected != current).then_some(selected)
+}
+
 impl Preferences {
     fn label_header(&mut self, ui: &mut egui::Ui) {
         help(
             ui,
-            "Workspaces show their ID by default. Add a label to show [M] Music, for example. Shortcuts and app rules still use M.",
+            "Labels appear beside the ID. Choose a default screen or leave it on Automatic. You can still move a workspace manually.",
         );
         ui.add_space(14.);
         ui.horizontal(|ui| {
-            ui.label(design::bold("Workspace labels", 14.));
+            ui.label(design::bold("Labels and screens", 14.));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let search = ui.add_sized(
                     [172., 33.],
@@ -386,18 +450,32 @@ impl Preferences {
         ui.add_space(6.);
     }
 
-    pub(super) fn labels(&mut self, ui: &mut egui::Ui, doc: &mut DocumentMut, scope: &[&str]) {
+    pub(super) fn labels(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &mut DocumentMut,
+        scope: &[&str],
+        live: &[String],
+        monitors: &[MonitorSnap],
+    ) {
         self.label_header(ui);
         let filter = self.filter.trim().to_lowercase();
         let labels = entries(doc, scope, LABELS);
-        let ids = destinations(doc, scope);
+        let defaults = entries(doc, scope, DEFAULTS);
+        let pins = entries(doc, scope, ASSIGNMENTS);
+        let mut ids = destinations(doc, scope);
+        for id in live {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
         design::card(ui).inner_margin(0).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
             let columns = table_line(ui, true);
             for (rect, name) in
                 columns
                     .into_iter()
-                    .zip(["ID", "Shortcut", "Label (optional)", "Menu preview"])
+                    .zip(["ID", "Shortcut", "Label (optional)", "Default screen"])
             {
                 cell(
                     ui,
@@ -427,11 +505,10 @@ impl Preferences {
                             continue;
                         }
                         shown = true;
-                        let [name, key, input, preview] = table_line(ui, false);
+                        let [name, key, input, screen] = table_line(ui, false);
                         if !ui.is_rect_visible(input) && !ui.memory(|m| m.has_focus(edit_id)) {
                             continue;
                         }
-                        cell(ui, name, design::bold(id, 13.));
                         let shortcut = workspace_shortcut(doc, scope, id);
                         let shortcut = if shortcut.is_empty() {
                             "Unbound"
@@ -449,11 +526,23 @@ impl Preferences {
                             set_label(doc, scope, id, &label);
                         }
                         let text = if label.is_empty() {
-                            egui::RichText::new(id)
+                            design::bold(id, 13.)
                         } else {
                             egui::RichText::new(format!("[{id}] {label}")).color(design::accent(ui))
                         };
-                        cell(ui, preview, text);
+                        cell(ui, name, text);
+                        let current = defaults.get(id).and_then(Value::as_str).unwrap_or_default();
+                        if let Some(selected) =
+                            default_screen(ui, screen, id, current, pins.contains_key(id), monitors)
+                        {
+                            let mut keys = path(scope, DEFAULTS);
+                            keys.push(id);
+                            if selected.is_empty() {
+                                remove(doc.as_item_mut(), &keys);
+                            } else {
+                                put(doc, &keys, selected.into());
+                            }
+                        }
                     }
                     if !shown {
                         ui.add_sized(
@@ -802,11 +891,13 @@ mod assignment_tests {
     fn display_label_matches_raw_name_escaped_pattern_index_and_specials() {
         let monitors = vec![
             MonitorSnap {
+                output_id: Some("cg-display-1".into()),
                 index: 1,
                 name: "Built-in Retina Display".into(),
                 is_primary: true,
             },
             MonitorSnap {
+                output_id: Some("cg-display-2".into()),
                 index: 2,
                 name: "Dell U2723QE (DP-1)".into(),
                 is_primary: false,

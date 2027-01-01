@@ -45,9 +45,10 @@
 
 ### 1.3 Upstream AeroSpace Practices Preserved vs. Intentional Divergence Allowlist
 
-Desktop Settings adds optional `workspace-labels` and exact-ID `app-launch` tables
+Desktop Settings adds optional `workspace-labels`, `workspace-default-monitor` and exact-ID `app-launch` tables
 as AeroGrid-only keys (§4). Legacy files require a separate AeroGrid copy before
-using either extension. Neither extension synthesizes shell commands or callbacks.
+using these extensions. None of them synthesize shell commands or callbacks.
+Unlike upstream force assignments, preferred screens allow temporary manual moves.
 Settings uses the shared configuration. A structured edit reconciles only that
 preference in existing overlays; explicit platform customization remains available
 in TOML. Legacy migration and first-file creation use the discovery home resolver,
@@ -416,6 +417,22 @@ acknowledgement, and leave the draft recoverable on errors. Watcher reloads rema
 only (`[M] Music`); commands, bindings, rules, monitor assignment and empty-workspace detection
 always use `M`. Names and shortcuts are independent. Preserve the existing root-layout versus
 focused-parent placement semantics. Resolve keyboard mappings per mode and platform.
+
+`workspace-default-monitor` merges exact workspace keys across overlays; an empty
+string masks an inherited default. Values are literal backend output IDs (up to
+512 UTF-8 bytes, no control characters), never indices or regexes. On GNOME use
+the unique named output instead of the bridge ordinal. Ignore synthetic, ambiguous
+and missing outputs. These identify OS outputs, not guaranteed hardware serials.
+Any configured force assignment takes precedence, even while unresolved.
+Resolve from the accepted topology at startup, reload and hotplug. Apply when a
+workspace is created or its resolved preference changes, including reconnection.
+Track both the exact ID and live monitor key. Unchanged targets preserve manual
+moves across refresh, reload and reorder unless the manually chosen output is lost.
+Automatic and disconnected defaults use normal placement; preferences alone
+do not create or retain a workspace. Exclude resolved defaults from cross-screen
+stub borrowing. Keep monitor updates separate from editor activation: coalesce
+the latest list with a watch channel, release the borrow before I/O, and retry
+atomic publication in the private session on failure.
 
 App actions carry a daemon-issued live window token, not a PID, name, path, shell fragment or
 configuration text. Reject stale selections, missing app IDs and unauthorized bridge senders.

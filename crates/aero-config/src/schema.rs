@@ -574,6 +574,8 @@ pub struct SynthesizedConfig {
     pub persistent_workspaces: Vec<LogicalWorkspaceName>,
     #[serde(default)]
     pub workspace_labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workspace_default_monitor: BTreeMap<LogicalWorkspaceName, String>,
     #[serde(default)]
     pub app_launch: BTreeMap<String, AppLaunchRule>,
     pub workspace_to_monitor_force_assignment:
@@ -653,6 +655,7 @@ impl Default for SynthesizedConfig {
             persistent_workspaces: Vec::new(),
             workspace_to_monitor_force_assignment: BTreeMap::new(),
             workspace_labels: BTreeMap::new(),
+            workspace_default_monitor: BTreeMap::new(),
             app_launch: BTreeMap::new(),
             gaps: GapsConfig::default(),
             focus_follows_mouse: FocusFollowsMouseConfig::default(),

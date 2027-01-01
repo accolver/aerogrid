@@ -368,7 +368,7 @@ impl Preferences {
         &mut self,
         ui: &mut egui::Ui,
         doc: &mut DocumentMut,
-        _scope: &[&str],
+        workspaces: &[String],
         page: &str,
         search: &str,
         profile: TargetProfile,
@@ -407,7 +407,7 @@ impl Preferences {
             }
             shown = true;
             if !all && matches!(first.kind, Kind::Labels) {
-                self.labels(ui, doc, &[]);
+                self.labels(ui, doc, &[], workspaces, monitors);
                 continue;
             }
             let heading = if all && first.page != page {
@@ -877,6 +877,7 @@ mod tests {
         design::install(&ctx);
         let mut prefs = Preferences::default();
         let monitors = vec![MonitorSnap {
+            output_id: Some("cg-display-1".into()),
             index: 1,
             name: "Built-in Retina Display".into(),
             is_primary: true,

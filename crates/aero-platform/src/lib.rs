@@ -259,6 +259,29 @@ pub struct MonitorInfo {
 }
 
 impl MonitorInfo {
+    #[must_use]
+    pub fn valid_output_id(id: &str) -> bool {
+        !id.trim().is_empty() && id.len() <= 512 && !id.chars().any(char::is_control)
+    }
+
+    /// GNOME's bridge ID is an ordinal. Prefer the named output and never
+    /// store an ordinal fallback or the pre-handshake Wayland placeholder.
+    #[must_use]
+    pub fn preference_id(&self) -> Option<&str> {
+        let id = match self.id.as_str() {
+            "wayland-bootstrap-0" | "x11-screen-0" | "__virtual_fallback__" => return None,
+            id if id.starts_with("gnome-mon-") => self.name.as_str(),
+            id => id,
+        };
+        if ["monitor-", "kde-mon-", "RANDR-"].iter().any(|prefix| {
+            id.strip_prefix(prefix)
+                .is_some_and(|n| n.parse::<usize>().is_ok())
+        }) {
+            return None;
+        }
+        Self::valid_output_id(id).then_some(id)
+    }
+
     /// Multiplier translating logical config units (gaps, accordion-padding, resize) into this
     /// monitor's native coordinate space (TDD.md §3.3).
     pub fn unit_scale(&self) -> f64 {

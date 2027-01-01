@@ -2858,6 +2858,7 @@ impl DaemonBrain {
             self.runtime_gaps.apply_to(&mut settings);
             self.world.settings = settings;
             self.world.sync_monitors(monitors);
+            self.update_editor_monitors();
         }
 
         // Prune any windows that disappeared while the compositor bridge was disconnected
@@ -3122,6 +3123,7 @@ impl DaemonBrain {
                 });
         self.world.settings = settings;
         self.world.sync_monitors(monitors);
+        self.update_editor_monitors();
         if self.mac_without_display() {
             // An empty diff won't supersede a queued Stage A or focus packet.
             // Keep park ownership and rollback bookkeeping for in-flight WAL writes.
@@ -4490,6 +4492,28 @@ impl DaemonBrain {
         }
     }
 
+    fn editor_monitors(&self) -> Vec<crate::desktop::MonitorSnap> {
+        self.world
+            .monitor_order()
+            .iter()
+            .map(|&mk| &self.world.monitors()[mk])
+            .filter(|mon| !mon.is_virtual_fallback && mon.info.id != "wayland-bootstrap-0")
+            .enumerate()
+            .map(|(idx, mon)| crate::desktop::MonitorSnap {
+                output_id: mon.info.preference_id().map(str::to_owned),
+                index: idx + 1,
+                name: mon.info.name.clone(),
+                is_primary: mon.info.is_primary,
+            })
+            .collect()
+    }
+
+    fn update_editor_monitors(&self) {
+        if let Some(editor) = &self.settings_editor {
+            editor.update_monitors(self.editor_monitors());
+        }
+    }
+
     #[must_use]
     pub fn settings_snapshot(&self, selection: Option<u64>) -> Option<crate::desktop::Snapshot> {
         self.settings_snapshot_for(selection, false)
@@ -4501,7 +4525,7 @@ impl DaemonBrain {
         selection: Option<u64>,
         open_app_rules: bool,
     ) -> Option<crate::desktop::Snapshot> {
-        use crate::desktop::{AppInfo, MonitorSnap, Snapshot};
+        use crate::desktop::{AppInfo, Snapshot};
         if self.read_only_daemon || self.world.is_lock_frozen() || self.is_shutdown_requested() {
             return None;
         }
@@ -4536,19 +4560,7 @@ impl DaemonBrain {
         if selection.is_some() && focus_app.is_none() {
             return None;
         }
-        let monitors = self
-            .world
-            .monitor_order()
-            .iter()
-            .map(|&mk| &self.world.monitors()[mk])
-            .filter(|mon| !mon.is_virtual_fallback)
-            .enumerate()
-            .map(|(idx, mon)| MonitorSnap {
-                index: idx + 1,
-                name: mon.info.name.clone(),
-                is_primary: mon.info.is_primary,
-            })
-            .collect();
+        let monitors = self.editor_monitors();
         Some(Snapshot {
             profile: self.profile,
             path: self.config_path.clone(),

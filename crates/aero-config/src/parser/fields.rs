@@ -759,6 +759,35 @@ fn unwrap_single_key_table<'a>(
     Some((actual_key, key_span, val))
 }
 
+pub(super) fn parse_workspace_defaults(
+    node: TomlNode<'_>,
+    backtrace: &str,
+    ctx: &mut FieldParseCtx<'_>,
+) -> BTreeMap<LogicalWorkspaceName, String> {
+    let mut defaults = BTreeMap::new();
+    let Some(table) = require_table(node, backtrace, ctx) else {
+        return defaults;
+    };
+    for (name, span, value) in table.entries() {
+        let path = join_path(backtrace, name);
+        let Some(id) = parse_string(value, &path, ctx) else {
+            continue;
+        };
+        match LogicalWorkspaceName::parse(name) {
+            Ok(ws) if id.is_empty() || aero_platform::MonitorInfo::valid_output_id(id) => {
+                defaults.insert(ws, id.to_owned());
+            }
+            _ => ctx.sink.error(
+                &path,
+                ctx.lines.span_for_range(span),
+                ctx.profile,
+                "invalid workspace or monitor identifier",
+            ),
+        }
+    }
+    defaults
+}
+
 pub(super) fn parse_workspace_labels(
     node: TomlNode<'_>,
     backtrace: &str,

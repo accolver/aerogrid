@@ -428,6 +428,133 @@ fn autosave_debounces_gui_and_raw_edits_flushes_and_avoids_legacy_loop() -> Resu
 }
 
 #[test]
+fn default_screen_retries_incomplete_update_and_preserves_draft() -> Result<()> {
+    let dir = io(tempfile::tempdir())?;
+    let path = dir.path().join(".aerogrid.toml");
+    io(fs::write(&path, "config-version = 2\n"))?;
+    let owner = io(File::create_new(dir.path().join("owner")))?;
+    io(owner.try_lock().map_err(std::io::Error::other))?;
+    let mut editor = Settings::open(
+        snapshot_for(path, TargetProfile::LinuxX11),
+        Some(dir.path().to_owned()),
+    )?;
+    editor.raw = Some("# pending".into());
+    let ctx = super::egui::Context::default();
+    let poll = |editor: &mut Settings| -> Result<()> {
+        editor.poll = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .ok_or("clock underflow")?;
+        editor.poll_session(&ctx);
+        Ok(())
+    };
+    io(fs::write(dir.path().join("monitors"), "["))?;
+    poll(&mut editor)?;
+    let reading = dir.path().join("reading-monitors");
+    assert!(reading.exists());
+    io(fs::write(
+        reading,
+        r#"[{"index":1,"name":"DP-1","is_primary":true}]"#,
+    ))?;
+    poll(&mut editor)?;
+    assert_eq!(editor.snapshot.monitors[0].name, "DP-1");
+    assert_eq!(editor.raw.as_deref(), Some("# pending"));
+    Ok(())
+}
+
+#[test]
+fn default_screen_picker_saves_exact_output_and_clears_without_renaming() -> Result<()> {
+    use eframe::egui::{self, Event, PointerButton, Pos2, RawInput, Shape};
+    let dir = io(tempfile::tempdir())?;
+    let path = dir.path().join(".aerogrid.toml");
+    io(fs::write(
+        &path,
+        "config-version = 2\npersistent-workspaces = ['M.1']\nworkspace-labels.'M.1' = 'Music'\n",
+    ))?;
+    let mut snapshot = snapshot_for(path.clone(), TargetProfile::LinuxX11);
+    for index in 1..=2 {
+        snapshot.monitors.push(aero_daemon::desktop::MonitorSnap {
+            output_id: Some(format!("DP-{index}")),
+            index,
+            name: "Panel".into(),
+            is_primary: index == 1,
+        });
+    }
+    let mut editor = Settings::open(snapshot, None)?;
+    editor.navigate("Workspaces");
+    let ctx = egui::Context::default();
+    super::design::install(&ctx);
+    let render = |editor: &mut Settings, events| {
+        let input = RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(960., 780.),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| editor.panel(ctx))
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.pos + t.galley.mesh_bounds.center().to_vec2(),
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let click = |editor: &mut Settings, label: &str| -> Result<()> {
+        render(editor, vec![]);
+        let rows = render(editor, vec![]);
+        let pos = rows
+            .iter()
+            .find(|(text, _)| text == label)
+            .ok_or_else(|| format!("Missing {label}: {rows:?}"))?
+            .1;
+        render(editor, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            render(
+                editor,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+            );
+        }
+        Ok(())
+    };
+    let rows = render(&mut editor, vec![]);
+    assert!(rows.iter().any(|(s, _)| s == "[M.1] Music"));
+    assert!(!rows.iter().any(|(s, _)| s == "Menu preview"));
+    click(&mut editor, "Automatic")?;
+    click(&mut editor, "2 · Panel")?;
+    editor.save(false)?;
+    let saved = io(fs::read_to_string(&path))?;
+    let parsed = parse_config_str(&saved, &parse_options(&editor.snapshot));
+    assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+    let config = parsed.active_config();
+    assert_eq!(
+        config.workspace_default_monitor[&config.persistent_workspaces[0]],
+        "DP-2"
+    );
+    editor.snapshot.monitors.pop();
+    click(&mut editor, "Disconnected · DP-2")?;
+    click(&mut editor, "Automatic")?;
+    editor.save(false)?;
+    let saved = io(fs::read_to_string(path))?;
+    let parsed = parse_config_str(&saved, &parse_options(&editor.snapshot));
+    assert!(parsed.active_config().workspace_default_monitor.is_empty());
+    assert_eq!(parsed.active_config().workspace_labels["M.1"], "Music");
+    Ok(())
+}
+
+#[test]
 fn focus_app_opens_app_rules_and_highlights_both_unconfigured_and_configured_apps() -> Result<()> {
     let dir = io(tempfile::tempdir())?;
     let path = dir.path().join(".aerogrid.toml");

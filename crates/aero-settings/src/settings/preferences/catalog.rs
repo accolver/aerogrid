@@ -60,12 +60,13 @@ catalog! {
     "Workspaces" => {
         "Workspace labels" => {
             "workspace-labels" => ("Optional display names", "Show a label next to the ID in workspace menus.", Labels),
+            "workspace-default-monitor" => ("Default screen", "Choose a connected monitor for each workspace.", Labels),
         }
         "Persistent workspaces" => {
             "persistent-workspaces" => ("Keep these workspaces available", "These workspaces exist even when empty.", Persistent),
         }
         "Display assignments" => {
-            "workspace-to-monitor-force-assignment" => ("Pin workspaces to displays", "Assign workspaces to connected displays, main, or secondary.", Map),
+            "workspace-to-monitor-force-assignment" => ("Pin workspaces to displays", "Pins override default screens and prevent manual moves to other displays.", Map),
         }
     }
     "App rules" => {

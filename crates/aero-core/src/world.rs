@@ -209,6 +209,8 @@ pub struct CoreSettings {
     pub monitor_gaps: Vec<GapConfig>,
     pub persistent_workspaces: Vec<LogicalWorkspaceName>,
     pub force_assigned_workspaces: BTreeMap<LogicalWorkspaceName, usize>,
+    /// Exact output IDs, excluding workspaces with explicit pins.
+    pub preferred_outputs: BTreeMap<LogicalWorkspaceName, String>,
 }
 
 impl Default for CoreSettings {
@@ -224,6 +226,7 @@ impl Default for CoreSettings {
             monitor_gaps: Vec::new(),
             persistent_workspaces: Vec::new(),
             force_assigned_workspaces: BTreeMap::new(),
+            preferred_outputs: BTreeMap::new(),
         }
     }
 }
@@ -437,6 +440,7 @@ pub struct NewWindowSpec {
 #[derive(Debug, Clone)]
 pub struct WorldState {
     pub settings: CoreSettings,
+    preferred_monitors: BTreeMap<LogicalWorkspaceName, (MonitorKey, String)>,
     pub(crate) monitors: SlotMap<MonitorKey, MonitorNode>,
     pub(crate) monitor_order: Vec<MonitorKey>,
     pub(crate) workspaces: SlotMap<WorkspaceKey, WorkspaceNode>,
@@ -520,6 +524,7 @@ impl WorldState {
             };
         }
 
+        world.sync_preferred_monitors();
         world.instantiate_configured_workspaces();
         world.focus_startup_minimum_workspaces();
         #[cfg(debug_assertions)]
@@ -530,6 +535,7 @@ impl WorldState {
     fn new_empty(settings: CoreSettings) -> Self {
         Self {
             settings,
+            preferred_monitors: BTreeMap::new(),
             monitors: SlotMap::with_key(),
             monitor_order: Vec::new(),
             workspaces: SlotMap::with_key(),
@@ -627,6 +633,37 @@ impl WorldState {
         ws_key
     }
 
+    /// Called only after startup, a configuration reload, or a topology change.
+    /// A generational key survives reordering but not removal and replacement.
+    pub fn sync_preferred_monitors(&mut self) {
+        let mut resolved = BTreeMap::new();
+        for (name, id) in &self.settings.preferred_outputs {
+            if self.settings.force_assigned_workspaces.contains_key(name) {
+                continue;
+            }
+            let mut matches = self.monitor_order.iter().copied().filter(|&mk| {
+                let mon = &self.monitors[mk];
+                !mon.is_virtual_fallback && mon.info.preference_id() == Some(id.as_str())
+            });
+            if let Some(mk) = matches.next()
+                && matches.next().is_none()
+            {
+                resolved.insert(name.clone(), (mk, id.clone()));
+            }
+        }
+        let moves: Vec<_> = resolved
+            .iter()
+            .filter_map(|(name, target)| {
+                let ws = *self.workspace_by_name.get(name)?;
+                (self.preferred_monitors.get(name) != Some(target)).then_some((ws, target.0))
+            })
+            .collect();
+        self.preferred_monitors = resolved;
+        for (ws, target) in moves {
+            self.reparent_workspace(ws, target);
+        }
+    }
+
     pub(crate) fn instantiate_configured_workspaces(&mut self) {
         // Create/reparent force-assigned workspaces first so persistent workspaces that are
         // also force-assigned inherit the target monitor's Auto orientation directly.
@@ -646,7 +683,11 @@ impl WorldState {
         if let Some(target_mon) = self.primary_monitor_key() {
             let persistent = self.settings.persistent_workspaces.clone();
             for name in persistent {
-                let _ = self.ensure_workspace_on_monitor(&name, target_mon);
+                let target = self
+                    .preferred_monitors
+                    .get(&name)
+                    .map_or(target_mon, |&(key, _)| key);
+                let _ = self.ensure_workspace_on_monitor(&name, target);
             }
         }
     }
@@ -827,6 +868,8 @@ impl WorldState {
     pub fn resolve_assigned_monitor_for_name(&self, name: &LogicalWorkspaceName) -> MonitorKey {
         if let Some(&idx) = self.settings.force_assigned_workspaces.get(name) {
             self.monitor_key_at_index_or_primary(idx)
+        } else if let Some(&(mk, _)) = self.preferred_monitors.get(name) {
+            mk
         } else {
             self.workspaces
                 .get(self.global_focus.workspace)
@@ -2565,6 +2608,21 @@ impl WorldState {
             let was_primary = self.monitors.get(mk).is_some_and(|m| m.info.is_primary);
             (!is_virt, !was_primary)
         });
+        // A temporary manual move ends when its destination disappears.
+        if !self.preferred_monitors.is_empty() {
+            let unchanged: BTreeSet<_> = desired_matches
+                .iter()
+                .filter_map(|(info, _, existing)| {
+                    let mk = (*existing)?;
+                    (self.monitors[mk].info.preference_id() == info.preference_id()).then_some(mk)
+                })
+                .collect();
+            self.preferred_monitors.retain(|name, _| {
+                self.workspace_by_name
+                    .get(name)
+                    .is_none_or(|&ws| unchanged.contains(&self.workspaces[ws].monitor))
+            });
+        }
         let mut orphan_iter = removable_monitors.into_iter();
 
         let mut adopt_slot: Vec<Option<MonitorKey>> = vec![None; desired_matches.len()];
@@ -2627,6 +2685,7 @@ impl WorldState {
         }
 
         self.monitor_order = new_order;
+        self.sync_preferred_monitors();
         self.instantiate_configured_workspaces();
         // If a newly added monitor still visibly shows an unconfigured empty placeholder > an
         // existing empty invisible workspace (e.g. KWin replacing bootstrap with [secondary, primary]
@@ -2648,6 +2707,7 @@ impl WorldState {
                 .settings
                 .force_assigned_workspaces
                 .contains_key(&cur_name)
+                || self.preferred_monitors.contains_key(&cur_name)
                 || self.settings.persistent_workspaces.contains(&cur_name)
             {
                 continue;
@@ -2825,6 +2885,7 @@ impl WorldState {
             let name = default_workspace_name_u64(n);
             if self.settings.persistent_workspaces.contains(&name)
                 || self.settings.force_assigned_workspaces.contains_key(&name)
+                || self.preferred_monitors.contains_key(&name)
                 || self.workspace_by_name.contains_key(&name)
             {
                 continue;
@@ -2843,6 +2904,7 @@ impl WorldState {
             if Some(existing) == excluding
                 || existing == self.global_focus.workspace
                 || self.settings.force_assigned_workspaces.contains_key(name)
+                || self.preferred_monitors.contains_key(name)
                 || self.is_workspace_visible(existing)
                 || !self.is_workspace_effectively_empty(existing)
             {
@@ -3012,6 +3074,7 @@ impl WorldState {
         for n in 1u64.. {
             let candidate = default_workspace_name_u64(n);
             if !self.workspace_by_name.contains_key(&candidate)
+                && !self.preferred_monitors.contains_key(&candidate)
                 && !self.settings.persistent_workspaces.contains(&candidate)
                 && !self
                     .settings

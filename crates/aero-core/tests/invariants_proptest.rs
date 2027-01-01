@@ -712,8 +712,104 @@ fn run_op_stream(
     (final_rects, focused_id)
 }
 
+#[test]
+fn default_screen_excludes_placeholder_outputs() {
+    let mut output = make_monitors(1).remove(0);
+    for id in [
+        "wayland-bootstrap-0",
+        "monitor-1",
+        "kde-mon-1",
+        "x11-screen-0",
+        "RANDR-2",
+    ] {
+        output.id = id.into();
+        assert_eq!(output.preference_id(), None, "{id}");
+    }
+}
+
+#[test]
+fn default_screen_replaces_gnome_connector_with_unchanged_ordinal() {
+    let mut outputs = make_monitors(2);
+    outputs[0].id = "gnome-mon-0".into();
+    outputs[1].id = "gnome-mon-1".into();
+    let name = ws_name(5);
+    let mut world = WorldState::new(
+        outputs.clone(),
+        CoreSettings {
+            preferred_outputs: [(name.clone(), outputs[0].name.clone())].into(),
+            ..CoreSettings::default()
+        },
+    );
+    let ws = world.cmd_workspace(&name);
+    let left = world.monitor_order()[0];
+    assert_eq!(world.workspaces()[ws].monitor(), left);
+    assert!(
+        world
+            .cmd_move_workspace_to_monitor_on(ws, MonitorTarget::Index(1))
+            .is_ok()
+    );
+    outputs[1].name = "replacement".into();
+    world.sync_monitors(outputs.clone());
+    world.refresh_model();
+    world.assert_invariants(true, true);
+    assert_eq!(world.workspaces()[ws].monitor(), left);
+    outputs[1].name = outputs[0].name.clone();
+    world.sync_monitors(outputs);
+    assert!(
+        world
+            .cmd_move_workspace_to_monitor_on(ws, MonitorTarget::Index(1))
+            .is_ok()
+    );
+    assert_eq!(
+        world.resolve_assigned_monitor_for_name(&name),
+        world.monitor_order()[1]
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn preferred_monitor_respects_manual_moves_and_recovers_after_unplug(
+        number in 1u8..10,
+        reorder in any::<bool>(),
+    ) {
+        let name = ws_name(number);
+        let mut monitors = make_monitors(2);
+        let mut world = WorldState::new(monitors.clone(), CoreSettings {
+            persistent_workspaces: vec![name.clone()],
+            preferred_outputs: [(name.clone(), "left_neg".to_owned())].into(),
+            ..CoreSettings::default()
+        });
+        let ws = world.cmd_workspace(&name);
+        let left = world.monitor_order()[0];
+        let right = world.monitor_order()[1];
+        prop_assert_eq!(world.workspaces()[ws].monitor(), left);
+        let parent = world.workspaces()[ws].root_tiling();
+        let clock = SimClock::new(0);
+        for handle in 1..=2 {
+            let inserted = world.insert_window(
+                test_spec(PlatformWindowHandle(handle), "tile", Rect::new(0, 0, 400, 300), clock.advance_ms(1)),
+                WindowPlacement::Tiling { parent }, false,
+            );
+            prop_assert!(inserted.is_some());
+        }
+        prop_assert_eq!(world.cmd_move_workspace_to_monitor_on(ws, MonitorTarget::Index(1)).ok(), Some(right));
+        if reorder { monitors.reverse(); }
+        world.sync_preferred_monitors();
+        world.sync_monitors(monitors.clone());
+        world.refresh_model();
+        prop_assert_eq!(world.workspaces()[ws].monitor(), right);
+        world.assert_invariants(true, true);
+        assert_exact_zero_overlap_tiles_partition(&world);
+        for topology in [make_monitors(1), vec![], monitors] {
+            world.sync_monitors(topology);
+            world.refresh_model();
+            world.assert_invariants(true, true);
+            assert_exact_zero_overlap_tiles_partition(&world);
+        }
+        prop_assert_eq!(&world.monitors()[world.workspaces()[ws].monitor()].info.id, "left_neg");
+    }
 
     #[test]
     fn per_output_gaps_partition_mixed_dpi_tiles_after_priority_reversal(
