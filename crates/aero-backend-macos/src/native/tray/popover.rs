@@ -303,14 +303,18 @@ impl TrayMenuTarget {
         let tags = ui.tags.borrow_mut().clear();
         ui.model.borrow_mut().reset();
         ui.anchors.take();
-        ui.pending.set(None);
         iv.gate.set_open(false);
-        if let Some(panel) = panel {
-            // SAFETY: Cancel only this live main-thread target's delayed UI callbacks.
-            // This does not cancel a submission already dispatched to the daemon.
+        // Dismissal preserves the outstanding gesture. Its deadline must outlive
+        // this presentation in case the action or its feedback never arrives.
+        if iv.removed.get() {
+            ui.pending.set(None);
+            // SAFETY: Teardown owns this main-thread target. No references into
+            // AppKit or Rust state are borrowed across cancellation.
             unsafe {
                 NSObject::cancelPreviousPerformRequestsWithTarget(self.as_ref());
             }
+        }
+        if let Some(panel) = panel {
             panel.popover.setDelegate(None);
             // SAFETY: This monitor belongs to this presentation, removed exactly once on main.
             unsafe {
@@ -342,7 +346,7 @@ impl TrayMenuTarget {
         while let Some(panel) = self.panel() {
             ui.dirty.set(false);
             let rendered = catch_unwind(AssertUnwindSafe(|| {
-                self.render_panel(&panel, preferred.take())
+                self.render_panel(&panel, preferred.take().as_ref())
             }));
             if !rendered.unwrap_or(false) {
                 self.dismiss();
@@ -355,12 +359,12 @@ impl TrayMenuTarget {
         ui.rendering.set(false);
     }
 
-    fn render_panel(&self, panel: &Panel, preferred: Option<Action>) -> bool {
+    fn render_panel(&self, panel: &Panel, preferred: Option<&Action>) -> bool {
         let iv = self.ivars();
         let ui = &iv.popover;
         let old = panel.host.subviews().firstObject();
         let offset = old.as_deref().map_or(0., view::scroll_offset);
-        let focused = preferred.clone().or_else(|| {
+        let focused = preferred.cloned().or_else(|| {
             let control = panel
                 .host
                 .window()?
@@ -400,7 +404,7 @@ impl TrayMenuTarget {
             sel!(onPopoverAction:),
             first,
             panel.max_height,
-            (offset, preferred.as_ref()),
+            (offset, preferred),
         );
         let size = root.frame().size;
         if !size.width.is_finite()
@@ -478,7 +482,7 @@ impl TrayMenuTarget {
                     .pending
                     .set(Some((edit.request_id, edit.token)));
                 // SAFETY: Typed NSNumber argument retained with the target on the main run
-                // loop until checkSubmission: runs or dismissal cancels the UI timeout.
+                // loop until checkSubmission: runs or teardown cancels the UI timeout.
                 unsafe {
                     self.performSelector_withObject_afterDelay(
                         sel!(checkSubmission:),

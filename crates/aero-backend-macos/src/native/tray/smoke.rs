@@ -1,12 +1,12 @@
 //! Opt-in, real `AppKit` smoke test. This process owns only its own status item;
 //! it never binds the daemon socket or writes a user's rules.
 use super::{MacOsTrayManager, ProbeGate, TrayAction, TrayApp, TrayMenuState};
-use objc2::{DefinedClass, MainThreadMarker, Message, rc::Retained};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, Message, rc::Retained};
 use objc2_app_kit::{
     NSAccessibility, NSAppearance, NSAppearanceCustomization, NSApplication,
     NSApplicationActivationPolicy, NSBitmapImageFileType, NSControl, NSRunningApplication, NSView,
 };
-use objc2_foundation::{NSDate, NSDictionary, NSRunLoop, NSString};
+use objc2_foundation::{NSDate, NSDictionary, NSPoint, NSRunLoop, NSString};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -102,6 +102,24 @@ fn control(application: &NSApplication, label: &str) -> Result<Retained<NSContro
     })
 }
 
+fn assert_hit(control: &NSControl) -> Result<(), String> {
+    // SAFETY: Main-thread fixture retains the live hierarchy throughout this
+    // synchronous hit test. No hierarchy changes or event callbacks occur here.
+    let (parent, container) = unsafe {
+        let parent = control.superview().ok_or("Detached control")?;
+        let container = parent.superview();
+        (parent, container)
+    };
+    let size = control.bounds().size;
+    let point = control.convertPoint_toView(
+        NSPoint::new(size.width / 2., size.height / 2.),
+        container.as_deref(),
+    );
+    let hit = parent.hitTest(point).ok_or("No hit target")?;
+    assert_eq!(hit.tag(), control.tag(), "control covered by a sibling");
+    Ok(())
+}
+
 fn click(control: &NSControl) {
     // SAFETY: Main thread. Live native controls owned by this fixture have valid
     // target/action pairs. No outstanding borrows; nil sender is permitted.
@@ -132,12 +150,31 @@ fn capture(root: &NSView, name: &str) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+fn application(mtm: MainThreadMarker) -> Result<Retained<NSApplication>, String> {
+    let application = NSApplication::sharedApplication(mtm);
+    let icon_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packaging/macos/AppIcon.icns"
+    );
+    let icon = objc2_app_kit::NSImage::initWithContentsOfFile(
+        objc2_app_kit::NSImage::alloc(),
+        &NSString::from_str(icon_path),
+    )
+    .ok_or("Missing app icon")?;
+    // SAFETY: The main-thread fixture owns this application and live, immutable
+    // image. AppKit retains the image and no callback borrows Rust state.
+    unsafe {
+        application.setApplicationIconImage(Some(&icon));
+    }
+    application.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    application.finishLaunching();
+    Ok(application)
+}
+
 /// Run on the main thread of an interactive macOS login session.
 pub fn run() -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("Needs main thread")?;
-    let application = NSApplication::sharedApplication(mtm);
-    application.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    application.finishLaunching();
+    let application = application(mtm)?;
     let gate = Arc::new(ProbeGate::default());
     let (tx, rx) = mpsc::sync_channel(8);
     let tray = MacOsTrayManager::install(
@@ -175,12 +212,14 @@ pub fn run() -> Result<(), String> {
         click(&button);
         let finder = control(&application, "Finder")?;
         assert!(gate.ticket().is_none());
+        assert_hit(&finder)?;
         click(&finder);
         let toggle = control(&application, "Always float")?;
         assert!(
             rx.try_recv().is_err(),
             "icon click dispatched a workspace or write"
         );
+        assert_hit(&toggle)?;
         click(&toggle);
         let action = wait("toggle gesture", || rx.try_recv().ok())?;
         let TrayAction::EditAppRule(edit) = action else {
@@ -214,6 +253,20 @@ pub fn run() -> Result<(), String> {
         click(&button);
         wait("dismissal", || gate.ticket())?;
     }
+    // Drop the next receipt, dismiss and deliver the timer's selector while
+    // closed. Reopening must not leave every edit control permanently disabled.
+    click(&button);
+    click(&*control(&application, "Finder")?);
+    click(&*control(&application, "Always float")?);
+    let TrayAction::EditAppRule(lost) = wait("second submission", || rx.try_recv().ok())? else {
+        return Err("missing edit".into());
+    };
+    click(&button);
+    wait("dismissal", || gate.ticket())?;
+    tray.target.edit_timeout(lost.request_id);
+    click(&button);
+    click(&*control(&application, "Finder")?);
+    control(&application, "Always float")?;
     tray.teardown();
     Ok(())
 }
