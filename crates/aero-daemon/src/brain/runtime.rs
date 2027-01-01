@@ -533,6 +533,8 @@ async fn run_actor_loop(
                     break;
                 };
                 let now = sim_now(started);
+                // An inbox completion or Settings action can win the select over a due sweep.
+                brain.expire_rule_write(now);
                 match msg {
                     ActorMsg::PlatformEvent(ev) => {
                         let is_shutdown = matches!(ev, PlatformEvent::ShutdownRequested);

@@ -1,6 +1,6 @@
 //! Local-only macOS gestures. The Brain owns admission and revocation; the blocking
 //! writer can only consume a permit for the immutable request it received.
-use super::{DaemonBrain, TargetProfile};
+use super::{DaemonBrain, SimInstant, TargetProfile};
 use aero_platform::backend::{
     MacTrayDetails, OneShotPermit, TrayApp, TrayRuleEdit, TrayRuleFeedback, TrayRuleStatus,
 };
@@ -40,6 +40,9 @@ enum Phase {
 struct Pending {
     job: Arc<RuleWrite>,
     phase: Phase,
+    // One budget covers dispatch, persistence and reload. After expiry, keep only
+    // the outstanding worker slot or a replaceable receipt for late confirmation.
+    deadline: Option<SimInstant>,
 }
 
 impl Drop for Pending {
@@ -70,7 +73,13 @@ impl InlineEditor {
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.as_ref().is_some_and(|p| p.deadline.is_some())
+    }
+
+    fn blocks_write(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.deadline.is_some() || matches!(p.phase, Phase::Writing))
     }
 
     pub(super) fn cancel(&self) {
@@ -80,6 +89,9 @@ impl InlineEditor {
     }
 
     fn report(&mut self, edit: &TrayRuleEdit, status: TrayRuleStatus) {
+        if edit.request_id != self.last_request {
+            return;
+        }
         self.feedback = Some(TrayRuleFeedback {
             request_id: edit.request_id,
             token: edit.token,
@@ -124,7 +136,7 @@ impl DaemonBrain {
 
     fn authorize_rule_write(&self, edit: &TrayRuleEdit) -> Result<RuleWrite, &'static str> {
         let stale = "App or configuration changed. Reopen the menu.";
-        if self.inline.busy() {
+        if self.inline.blocks_write() {
             return Err("Another app rule is saving.");
         }
         let previous = self.last_tray_state.as_ref().ok_or(stale)?;
@@ -168,6 +180,7 @@ impl DaemonBrain {
                 self.inline.pending = Some(Pending {
                     job: Arc::new(job),
                     phase: Phase::Queued,
+                    deadline: Some(self.now.plus_millis(5_000)),
                 });
                 TrayRuleStatus::Saving
             }
@@ -190,6 +203,30 @@ impl DaemonBrain {
         {
             job.permit.cancel();
         }
+    }
+
+    pub(super) fn expire_rule_write(&mut self, now: SimInstant) {
+        let Some(pending) = &mut self.inline.pending else {
+            return;
+        };
+        if pending.deadline.is_none_or(|deadline| now < deadline) {
+            return;
+        }
+        pending.deadline = None;
+        let job = Arc::clone(&pending.job);
+        // A claimed replacement cannot be undone. It still holds the shared
+        // editor lock, so opening Settings cannot race a second replacement.
+        job.permit.cancel();
+        let status = if matches!(pending.phase, Phase::Confirming(_)) {
+            TrayRuleStatus::Unconfirmed
+        } else {
+            if matches!(pending.phase, Phase::Queued) {
+                self.inline.pending = None;
+            }
+            TrayRuleStatus::Failed("Save timed out. Check Settings before retrying.".into())
+        };
+        self.inline.report(&job.edit, status);
+        self.sync_tray_state();
     }
 
     pub(super) fn take_rule_write(&mut self) -> Option<Arc<RuleWrite>> {
@@ -221,6 +258,9 @@ impl DaemonBrain {
                     && self.inline.revision == Some(hash)
                 {
                     self.finish_rule_reload();
+                } else if pending.deadline.is_none() {
+                    self.inline.report(&job.edit, TrayRuleStatus::Unconfirmed);
+                    self.sync_tray_state();
                 }
                 true
             }

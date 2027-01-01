@@ -297,6 +297,121 @@ fn settings_startup_and_pending_writes_are_mutually_exclusive() -> Result<(), Bo
 }
 
 #[test]
+fn expired_write_releases_settings_but_keeps_one_worker_slot() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, CONFIG)?;
+    let (cfg, backend, coord) = fixture(&path);
+    let mut brain = DaemonBrain::new(cfg, backend, coord, SubscriberHub::new(), SimInstant(0));
+    let (editor, requests) = Editor::capture();
+    brain.settings_editor = Some(editor);
+    // Pause before discovery to isolate the inline deadline from layout echoes.
+    brain.handle_tray_action(TrayAction::ToggleEnable);
+    brain.push_platform_event(window());
+    brain.drain_all(SimInstant(10));
+    assert!(!brain.has_pending_deadlines());
+    let mut edit = gesture(brain.last_tray_state.as_ref().ok_or("missing menu")?)?;
+    submit(&mut brain, &edit);
+    let job = brain.take_rule_write().ok_or("missing write")?;
+    brain.expire_deadlines(SimInstant(5_000_019));
+    assert!(brain.has_pending_deadlines());
+    brain.handle_tray_action(TrayAction::EditConfig);
+    assert!(requests.try_recv().is_err());
+    brain.expire_deadlines(SimInstant(5_000_020));
+    assert!(!brain.inline.busy());
+    assert!(!brain.has_pending_deadlines());
+    let menu = brain.last_tray_state.as_ref().ok_or("missing menu")?;
+    assert!(matches!(
+        menu.mac.rule_feedback.as_ref().map(|f| &f.status),
+        Some(TrayRuleStatus::Failed(reason)) if reason.contains("timed out")
+    ));
+    brain.handle_tray_action(TrayAction::EditConfig);
+    drop(requests.try_recv()?);
+    edit.request_id += 1;
+    submit(&mut brain, &edit);
+    assert!(brain.take_rule_write().is_none());
+    let result = job.save();
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_to_string(&path)?, CONFIG);
+    assert!(!brain.rule_write_completed(&job, result));
+    let menu = brain.last_tray_state.as_ref().ok_or("missing menu")?;
+    assert_eq!(
+        menu.mac.rule_feedback.as_ref().map(|f| f.request_id),
+        Some(edit.request_id)
+    );
+    // A queued job that never dispatched must not reserve a worker slot.
+    edit.request_id += 1;
+    submit(&mut brain, &edit);
+    assert!(brain.inline.busy());
+    brain.expire_deadlines(SimInstant(10_000_020));
+    assert!(brain.take_rule_write().is_none());
+    edit.request_id += 1;
+    submit(&mut brain, &edit);
+    assert!(brain.take_rule_write().is_some());
+    Ok(())
+}
+
+#[test]
+fn late_save_or_reload_does_not_reacquire_settings_admission() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("config.toml");
+    for case in ["late save", "late reload", "newer request"] {
+        std::fs::write(&path, CONFIG)?;
+        let (mut brain, mut edit) = setup(&path)?;
+        let (editor, requests) = Editor::capture();
+        brain.settings_editor = Some(editor);
+        submit(&mut brain, &edit);
+        let job = brain.take_rule_write().ok_or("missing write")?;
+        let hash = job.save()?;
+        brain.expire_deadlines(SimInstant(4_000_020));
+        if case == "late reload" {
+            assert!(brain.rule_write_completed(&job, Ok(hash)));
+        }
+        brain.expire_deadlines(SimInstant(5_000_020));
+        assert!(!brain.inline.busy(), "{case}");
+        brain.handle_tray_action(TrayAction::EditConfig);
+        let _active = requests.try_recv()?;
+        if case == "newer request" {
+            edit.request_id += 1;
+            submit(&mut brain, &edit);
+        }
+        if case != "late reload" {
+            assert!(brain.rule_write_completed(&job, Ok(hash)));
+        }
+        assert!(!brain.inline.busy());
+        let feedback = |brain: &DaemonBrain| {
+            brain
+                .last_tray_state
+                .as_ref()
+                .and_then(|m| m.mac.rule_feedback.clone())
+        };
+        let receipt = feedback(&brain).ok_or("missing receipt")?;
+        assert_eq!(receipt.request_id, edit.request_id);
+        if case == "newer request" {
+            assert!(matches!(receipt.status, TrayRuleStatus::Failed(_)));
+        } else {
+            assert_eq!(receipt.status, TrayRuleStatus::Unconfirmed);
+        }
+        let loaded = crate::config_discovery::load_config_source_blocking(Some(&path))?;
+        assert_eq!(
+            brain.apply_background_config_reload(loaded, true).exit_code,
+            0
+        );
+        brain.finish_rule_reload();
+        assert!(!brain.inline.busy());
+        if case == "newer request" {
+            assert_eq!(feedback(&brain), Some(receipt));
+        } else {
+            assert_eq!(
+                feedback(&brain).ok_or("missing receipt")?.status,
+                TrayRuleStatus::Saved
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn invalidation_after_dispatch_stops_real_guarded_replace() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().canonicalize()?.join("config.toml");

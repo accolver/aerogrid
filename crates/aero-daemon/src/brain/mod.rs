@@ -1084,11 +1084,12 @@ impl DaemonBrain {
         self.active_tx.is_some()
     }
 
-    /// True iff ANY Brain deadline timer is armed (RPC, Focus FSM, Geometry FSM, `PendingTransition`,
+    /// True iff ANY Brain deadline timer is armed (RPC, inline edit, Focus FSM, Geometry FSM, `PendingTransition`,
     /// or post-unlock tombstone settle grace) so `run_actor_loop` sweeps them reliably (`TDD.md §6.3`).
     #[must_use]
     pub fn has_pending_deadlines(&self) -> bool {
         self.mac_move.is_some_and(|m| m.frame.is_some())
+            || self.inline.busy()
             || self.active_tx.is_some()
             || !self.x11_handoffs.retirements.is_empty()
             || self.focus_fsm.expectation().is_some()
@@ -1885,6 +1886,7 @@ impl DaemonBrain {
     /// Sweeps RPC deadlines (`1.5 s`), `PendingTransition` expirations, and Echo FSM deadlines.
     pub fn expire_deadlines(&mut self, now: SimInstant) {
         self.advance_now(now);
+        self.expire_rule_write(self.now);
         self.expire_mac_move();
 
         // 1. Suspended Lane-2 RPC deadline (`1.5 s`).
