@@ -526,6 +526,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inline_edits_are_not_bridge_actions() {
+        use backend::{TrayAction, TrayRuleEdit};
+        let edit = TrayAction::EditAppRule(TrayRuleEdit {
+            request_id: 1,
+            token: 2,
+            origin: "G".into(),
+            revision: [0; 32],
+            floating: true,
+            workspace: None,
+        });
+        assert!(serde_json::to_string(&edit).is_err());
+        let payload = serde_json::json!({"EditAppRule": {
+            "request_id": 1, "token": 2, "origin": "G", "revision": vec![0_u8; 32],
+            "floating": true, "workspace": null
+        }});
+        assert!(serde_json::from_value::<TrayAction>(payload).is_err());
+    }
+
+    #[test]
     fn sim_clock_advances_deterministically_and_saturates_without_wrapping() {
         let clock = SimClock::new(100);
         assert_eq!(clock.now(), SimInstant(100));

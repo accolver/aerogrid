@@ -440,6 +440,34 @@ An action can only present an editor: changing the file requires a separate expl
 user gesture. Keep PID, config path and app metadata out of bridge snapshots. Retain native
 tray authorization, overflow access, recovery and quit. Missing icons never identify a rule.
 
+**macOS inline editor (#345).** The status button anchors an AppKit popover. Selecting an
+icon only presents local controls. Manage app rules uses `AppSettings(token)`. Only a separate
+explicit toggle or destination choice may send a `#[serde(skip)]` local edit, never a bridge
+or CLI message. Reject on any other profile, stale representative token or originating
+workspace, unavailable ID, invalid destination, lock/sleep, shutdown, read-only, or changed
+source. Bind the daemon-local one-shot authorization to the request ID, app identity,
+workspace, session, accepted path, revision and generation. Keep accepted editor revision
+across pause. Revoke on identity, revision and lifecycle changes and check at the guarded
+atomic persistence boundary, not just when enqueueing. Never delay restoration for a writer.
+
+Serialize host admission for Settings startup, open sessions and a single bounded inline
+write. Reject conflicting edits immediately rather than queuing behind an open session.
+Run the shared Settings transformation and locked writer off-Brain. Compare the source and
+candidate across all five profiles including masks and protected callbacks; reject ambiguous
+changes and migration needs. Persist terminal feedback in local snapshots keyed by token
+and request, with a UI deadline for dropped submissions. A successful replacement is not
+reload confirmation: request manual reload even when paused and match accepted path and
+content hash (including watcher-first completion); show unconfirmed otherwise.
+
+Use main-thread retained native targets with non-reused generation tags and disjoint icon
+and workspace hit regions. Validate the anchor and loaded content before presenting. Never
+hold Rust borrows over AppKit calls. Suppress both scheduling and delivery of stale pointer
+focus probes across presentation generations. Clear suppression and invalidate targets on
+failed presentation, dismissal, lock, sleep and teardown. Focus the first enabled control,
+restore keyboard focus by semantic identity on updates and collapse, support nested Escape,
+VoiceOver names and keyboard-accessible overflow and empty workspaces. Keep mode escape,
+health warnings, recovery, verified TCC reset and graceful quit available.
+
 `[app-launch."<app-id>"]` is a shared opt-in exact-match table with optional
 `floating = true` and `workspace = "M"` for eligible unseen top-level windows (both during
 initial startup adoption/discovery and on live interactive window creation). No embedded
@@ -968,7 +996,7 @@ Unify strictly on **`madsmtm/objc2`** (`objc2 0.6`, `block2 0.6`, `dispatch2 0.3
 **Native child launch (#56, #196).** After Cocoa initialization, launch exec jobs and tray helpers with Darwin `posix_spawn`. A child-side hook would force fork and can crash in libSystem before the hook runs. Reset TERM, INT and PIPE and clear the child signal mask in spawn attributes. User jobs retain literal argv, their own PATH and environment, HOME working directory, null streams and separate process group. A process-wide reaper arms a kqueue SIGCHLD filter before launch and serializes registration with exact-PID nonblocking waits. Check immediately for fast exits, retain ownership after waiter cancellation and wake waiters outside locks. Refuse new launches before spawning if the 1024 slots are occupied. Tray workers wait for their own helpers directly. The watchdog still starts before GCD signal setup.
 
 1. **OS Main Thread (`NSApplication::run()`, `MainThreadMarker`):** Owns `NSStatusBar` tray, `NSWorkspace` notifications, `NSApplication.didChangeScreenParametersNotification`, `NSDistributedNotificationCenter` (`com.apple.screenIsLocked`/`Unlocked`), `NSEvent` global monitors (**`leftMouseDown`**, `leftMouseUp`, `mouseMoved`), `NSPanel` Secure Input & Volume HUDs, Carbon hotkeys, and `NSRunningApplication::activateWithOptions(ActivateIgnoringOtherApps)`.
-   - **Workspace menu and config editing.** The macOS-only local tray snapshot counts live workspace members by app, excluding unassigned windows. AppKit resolves icons lazily. Keep nonempty rows above a five-column grid of empty workspaces. Retain a keyboard-accessible submenu on the grid heading. Both paths respect enabled and read-only state. Each main-thread button owns its workspace and action sink, holds no menu reference, and copies the action before cancelling tracking. Disable both editing actions in read-only mode. Launch the config UI off the Brain as an isolated child before daemon initialization, reset signal handling, reap off-main and serialize sessions. Never inherit recovery handles. Rediscover the active file on open and save. Reject stale sources, missing explicit files and ambiguity. Edit the original TOML, validate with reload options and atomically persist beside the target preserving permissions and symlinks. Only seed absent defaults with exclusive creation. Request reload after a successful GUI save. Pass paths as data, never as shell code.
+   - **Workspace menu and config editing.** The macOS-only local tray snapshot counts live workspace members by app, excluding unassigned windows. AppKit resolves icons lazily. Keep nonempty rows above a five-column grid of empty workspaces. Use a keyboard-accessible disclosure on the grid heading (submenu in fallback mode). Both paths respect enabled and read-only state. Bind each main-thread button to an immutable action and copy that action before dismissal. Disable both editing actions in read-only mode. Launch the config UI off the Brain as an isolated child before daemon initialization, reset signal handling, reap off-main and serialize sessions. Never inherit recovery handles. Rediscover the active file on open and save. Reject stale sources, missing explicit files and ambiguity. Edit the original TOML, validate with reload options and atomically persist beside the target preserving permissions and symlinks. Only seed absent defaults with exclusive creation. Request reload after a successful GUI save. Pass paths as data, never as shell code.
    - **Accessibility onboarding before runtime startup.** Only an untrusted interactive macOS app bundle opens the Accessibility pane and shows a movable, nonactivating drag panel. Unbundled launches retain the standard prompt. Trusted launches, recovery and `--no-ax-prompt` skip the panel. Before workers, IPC, WAL or the Brain start, the main thread may sample on-screen layer, PID and bounds for Settings placement for up to two seconds. Use AppKit visible frames and honor Reduce Motion. The preflight pumps events with bounded waits without nesting `NSApplication.run`. Retain the panel, source, bundle URL and drag session through drag completion, even on timeout or grant. Hold no mutable borrows across AppKit calls. A copy-only file URL drag never proves consent. Close or five minutes without approval exits with code 2. Only a fresh nonprompting trust check allows normal startup.
    - **Signals (Zero POSIX UB):** Block `SIGTERM`/`SIGINT` on all threads at startup; receive via GCD `dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL)` forwarding `Shutdown` into Lane 1 — never running ObjC/AX in a POSIX signal handler.
 2. **Per-PID AX Worker Threads (`stack_size = 256–512 KiB` per tracked `pid_t`):**

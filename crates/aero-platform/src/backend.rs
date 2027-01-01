@@ -204,8 +204,38 @@ pub struct TrayApp {
     pub workspace: Option<String>,
 }
 
+/// A separate local editor gesture, never a serialized command or app identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayRuleEdit {
+    pub request_id: u64,
+    pub token: u64,
+    pub origin: String,
+    pub revision: [u8; 32],
+    pub floating: bool,
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayRuleStatus {
+    Saving,
+    Saved,
+    Unconfirmed,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayRuleFeedback {
+    pub request_id: u64,
+    pub token: u64,
+    pub status: TrayRuleStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MacTrayDetails {
+    pub rule_revision: Option<[u8; 32]>,
+    pub rule_feedback: Option<TrayRuleFeedback>,
+    pub settings_open: bool,
+    pub locked: bool,
     pub by_workspace: std::collections::BTreeMap<String, Vec<TrayApp>>,
     pub config_path: Option<std::path::PathBuf>,
     pub explicit: bool,
@@ -316,6 +346,9 @@ pub enum TrayAction {
     /// Open an editor only. The daemon resolves this token against live windows.
     #[serde(skip)]
     AppSettings(u64),
+    /// Explicit native macOS inline editor interaction. Never accept via IPC.
+    #[serde(skip)]
+    EditAppRule(TrayRuleEdit),
     /// Switch to the selected workspace name.
     SwitchWorkspace(String),
     /// Trigger Brain-owned non-blocking recovery/unhide (`enable off` / refresh).
