@@ -1755,6 +1755,7 @@ impl DaemonBrain {
                 editor.accepted(loaded.content_hash);
             }
             self.config_generation = self.config_generation.saturating_add(1);
+            self.inline.rule_generation = self.config_generation;
             self.sync_runtime_backend_config();
             self.sync_start_at_login(false);
             self.clear_all_clamped_windows();

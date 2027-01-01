@@ -10,6 +10,7 @@ fn edit(source: &str, floating: bool, workspace: Option<&str>) -> TrayRuleEdit {
         request_id: 1,
         token: 2,
         origin: "1".into(),
+        rule_generation: 1,
         revision: *blake3::hash(source.as_bytes()).as_bytes(),
         floating,
         workspace: workspace.map(str::to_owned),

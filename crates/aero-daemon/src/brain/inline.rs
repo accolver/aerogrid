@@ -50,7 +50,8 @@ impl Drop for Pending {
 
 #[derive(Default)]
 pub(super) struct InlineEditor {
-    // Unlike the watcher's race detector, the accepted revision survives pause.
+    // Snapshot only on accepted reloads: pause also advances config_generation.
+    pub(super) rule_generation: u64,
     pub(super) revision: Option<[u8; 32]>,
     // IPC activity can thaw the world but cannot unlock a user session.
     pub(super) locked: bool,
@@ -62,6 +63,7 @@ pub(super) struct InlineEditor {
 impl InlineEditor {
     pub(super) fn new(revision: Option<[u8; 32]>) -> Self {
         Self {
+            rule_generation: 1,
             revision,
             ..Self::default()
         }
@@ -100,6 +102,7 @@ impl DaemonBrain {
             .settings_editor
             .as_ref()
             .is_some_and(crate::desktop::Editor::is_open);
+        mac.rule_generation = self.inline.rule_generation;
         mac.rule_revision = self.config_path.as_ref().and(self.inline.revision);
         mac.rule_feedback.clone_from(&self.inline.feedback);
     }
@@ -109,6 +112,7 @@ impl DaemonBrain {
             && !self.read_only_daemon
             && !mac.locked
             && !mac.settings_open
+            && mac.rule_generation == edit.rule_generation
             && mac.rule_revision == Some(edit.revision)
             && edit.workspace.as_ref().is_none_or(|name| {
                 self.world
@@ -135,6 +139,7 @@ impl DaemonBrain {
         let app = representative(&mac, edit).ok_or(stale)?;
         if !self.may_edit(&mac, edit)
             || previous.mac.config_path != mac.config_path
+            || previous.mac.rule_generation != mac.rule_generation
             || previous.mac.rule_revision != mac.rule_revision
             || !representative(&previous.mac, edit)
                 .is_some_and(|old| old.id == app.id && old.pid == app.pid)

@@ -210,6 +210,8 @@ pub struct TrayRuleEdit {
     pub request_id: u64,
     pub token: u64,
     pub origin: String,
+    /// Echo the generation that rendered this gesture, not the latest tray snapshot.
+    pub rule_generation: u64,
     pub revision: [u8; 32],
     pub floating: bool,
     pub workspace: Option<String>,
@@ -236,6 +238,8 @@ pub struct TrayRuleFeedback {
     reason = "Independent source, tab, editor and session flags"
 )]
 pub struct MacTrayDetails {
+    /// Opaque identity of the accepted configuration, even across byte-identical reloads.
+    pub rule_generation: u64,
     pub rule_revision: Option<[u8; 32]>,
     pub rule_feedback: Option<TrayRuleFeedback>,
     pub settings_open: bool,

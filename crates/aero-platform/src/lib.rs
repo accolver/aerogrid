@@ -532,13 +532,15 @@ mod tests {
             request_id: 1,
             token: 2,
             origin: "G".into(),
+            rule_generation: 3,
             revision: [0; 32],
             floating: true,
             workspace: None,
         });
         assert!(serde_json::to_string(&edit).is_err());
         let payload = serde_json::json!({"EditAppRule": {
-            "request_id": 1, "token": 2, "origin": "G", "revision": vec![0_u8; 32],
+            "request_id": 1, "token": 2, "origin": "G", "rule_generation": 3,
+            "revision": vec![0_u8; 32],
             "floating": true, "workspace": null
         }});
         assert!(serde_json::from_value::<TrayAction>(payload).is_err());

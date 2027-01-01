@@ -69,6 +69,7 @@ fn gesture(menu: &TrayMenuState) -> Result<TrayRuleEdit, &'static str> {
         request_id: 1,
         token: apps[0].token,
         origin: origin.clone(),
+        rule_generation: menu.mac.rule_generation,
         revision: menu.mac.rule_revision.ok_or("missing accepted revision")?,
         floating: true,
         workspace: Some("2".into()),
@@ -211,6 +212,50 @@ fn rejects_stale_or_unauthorized_gestures() -> Result<(), Box<dyn Error>> {
             assert!(matches!(f.status, TrayRuleStatus::Failed(_)), "{case}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn identical_bytes_at_a_new_accepted_path_invalidate_queued_gestures() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let first = dir.path().join("first.toml");
+    let second = dir.path().join("second.toml");
+    std::fs::write(&first, CONFIG)?;
+    std::fs::write(&second, CONFIG)?;
+    let (mut brain, stale) = setup(&first)?;
+    let loaded = crate::config_discovery::load_config_source_blocking(Some(&second))?;
+    assert_eq!(
+        brain.apply_background_config_reload(loaded, true).exit_code,
+        0
+    );
+    brain.sync_tray_state();
+    let menu = brain.last_tray_state.as_ref().ok_or("missing menu")?;
+    assert_eq!(menu.mac.config_path.as_ref(), Some(&second));
+    let mut fresh = gesture(menu)?;
+    assert_eq!(fresh.revision, stale.revision);
+    assert_eq!(fresh.token, stale.token);
+    assert_eq!(fresh.origin, stale.origin);
+
+    submit(&mut brain, &stale);
+    assert!(
+        brain.take_rule_write().is_none(),
+        "stale gesture authorized"
+    );
+    let menu = brain.last_tray_state.as_ref().ok_or("missing menu")?;
+    assert!(matches!(
+        menu.mac.rule_feedback.as_ref().map(|f| &f.status),
+        Some(TrayRuleStatus::Failed(_))
+    ));
+
+    fresh.request_id += 1;
+    submit(&mut brain, &fresh);
+    brain
+        .take_rule_write()
+        .ok_or("fresh gesture rejected")?
+        .save()?;
+    assert_eq!(std::fs::read_to_string(first)?, CONFIG);
+    assert_ne!(std::fs::read_to_string(second)?, CONFIG);
     Ok(())
 }
 

@@ -40,6 +40,7 @@ impl Selection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Intent {
     selection: Selection,
+    rule_generation: u64,
     revision: [u8; 32],
 }
 
@@ -217,6 +218,7 @@ impl Model {
         selection.app(state)?;
         let intent = Rc::new(Intent {
             selection: selection.clone(),
+            rule_generation: state.mac.rule_generation,
             revision: state.mac.rule_revision?,
         });
         if self.submission.as_ref().is_some_and(|s| match s.status {
@@ -335,6 +337,7 @@ impl Model {
             request_id,
             token: app.token,
             origin: intent.selection.origin.clone(),
+            rule_generation: intent.rule_generation,
             revision: intent.revision,
             floating,
             workspace,
@@ -1056,6 +1059,19 @@ mod tests {
             });
         let Some(reset) = reset else { panic!() };
         assert_eq!(model.activate(reset, &state), Effect::ResetAccessibility);
+    }
+
+    #[test]
+    fn rendered_toggle_cannot_target_a_new_generation_with_the_same_revision() {
+        let mut state = state(1);
+        let mut model = Model::default();
+        select(&mut model, &state, 0);
+        let old_toggle = toggle(&model, &state);
+        state.mac.rule_generation += 1;
+        assert_eq!(model.activate(old_toggle, &state), Effect::Render);
+        let edit = submit(&mut model, &state);
+        assert_eq!(edit.rule_generation, state.mac.rule_generation);
+        assert_eq!(edit.request_id, 1);
     }
 
     #[test]
