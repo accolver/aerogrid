@@ -76,6 +76,17 @@ fn check_candidate(
             return Err(CALLBACK.into());
         }
         let original = before.profiles.get_mut(profile).ok_or(INVALID)?;
+        // The writer removes editable callbacks. A remaining simple callback can
+        // still run when a conditional stop doesn't match, even if the effective
+        // rule omits it. Changing explicit entry presence toggles its suppression.
+        if original.app_launch.contains_key(id) != cfg.app_launch.contains_key(id)
+            && cfg.on_window_detected.iter().any(|cb| {
+                cb.simple_app_launch_rule()
+                    .is_some_and(|(app, _)| app == id)
+            })
+        {
+            return Err(CALLBACK.into());
+        }
         remove_edited_rule(original, id);
         remove_edited_rule(cfg, id);
         if original != cfg {

@@ -116,6 +116,42 @@ fn refuses_to_clear_or_import_a_protected_stop_barrier() -> Result<()> {
 }
 
 #[test]
+fn adding_or_clearing_a_rule_cannot_toggle_a_callback_behind_a_title_stop() -> Result<()> {
+    let dir = io(tempfile::tempdir())?;
+    let path = dir.path().join("rules.toml");
+    for scope in ["", "os.linux.gnome."] {
+        for (prefix, workspace) in [
+            ("app-launch.'com.example.App'.workspace = 'M'\n", None),
+            ("", Some("M")),
+        ] {
+            let source = format!(
+                "{BASE}{prefix}[[{scope}on-window-detected]]
+if.app-id = 'com.example.App'
+if.window-title-regex-substring = 'Popup'
+run = 'layout floating'
+
+[[{scope}on-window-detected]]
+if.app-id = 'com.example.App'
+run = 'move-node-to-workspace 2'
+"
+            );
+            io(fs::write(&path, &source))?;
+            let result = save_inline(
+                Some(&path),
+                true,
+                false,
+                "com.example.App",
+                &edit(&source, false, workspace),
+                || panic!("unexpected write: {source}"),
+            );
+            assert_eq!(result.err().as_deref(), Some(CALLBACK), "{source}");
+            assert_eq!(io(fs::read_to_string(&path))?, source);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn editing_an_explicit_rule_keeps_overridden_stop_and_trailing_callback() -> Result<()> {
     let dir = io(tempfile::tempdir())?;
     let path = dir.path().join("rules.toml");
