@@ -25,6 +25,11 @@ fn delete_hover_brightens_only_while_pointing_at_the_button() {
     render(outside);
     render(outside);
     let idle = render(outside);
+    assert_eq!(
+        idle.platform_output.cursor_icon,
+        egui::CursorIcon::Default,
+        "modal backdrop"
+    );
     let (center, base) = idle
         .shapes
         .iter()

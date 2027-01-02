@@ -11,7 +11,6 @@ use toml_edit::DocumentMut;
 // Do not derive Debug: titles and search text may contain private data.
 #[derive(Default)]
 pub(super) struct Browser {
-    pub(super) manage: bool,
     icons: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     refresh: Refresh,
     history: Option<History>,
@@ -142,13 +141,6 @@ impl Browser {
                     && !self.refresh.is_pending()
                 {
                     self.refresh.request_windows();
-                }
-                if ui
-                    .button("Manage defaults")
-                    .on_hover_text("Edit app defaults, exact window titles or add a closed app")
-                    .clicked()
-                {
-                    self.manage = true;
                 }
             });
         });
@@ -408,7 +400,7 @@ impl Browser {
                     .get(app_id)
                     .is_some_and(|titles| titles.contains_key(&self.text))
             {
-                ui.weak("An exact launch rule takes priority for this title. Edit it in Manage defaults.");
+                ui.weak("An exact launch rule takes priority for this title. Use Edit TOML to change it.");
             }
             if !view.callbacks.custom.is_empty() || !view.callbacks.launch_ids.is_empty() {
                 ui.weak(
@@ -783,6 +775,8 @@ run = 'close'
         );
         assert!(pos("Launch rules").is_none());
         assert!(pos("App defaults").is_none());
+        assert!(pos("Manage defaults").is_none());
+        assert!(pos("Refresh").is_some());
         assert!(pos("Active windows").is_some());
         assert!(pos("Saved rules").is_some());
         assert!(pos("Saved custom rules").is_none());

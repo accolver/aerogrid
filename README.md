@@ -141,8 +141,8 @@ With no daemon running, the offline editor saves to disk.
   an existing binding, and edits its commands.
 - **Layout & gaps** separates where new windows join a workspace from the
   starting layout for new workspaces, and configures unified Inner and Outer gaps.
-- In **App rules → Manage defaults**, choose a running app or enter an app ID to set
-  **Start floating** and **Open on**. Simple
+- In **App rules**, select a running window to set **Floating** and **Workspace**.
+  Use **Edit TOML** to configure a closed app by ID. Simple
   `if.app-id`-only `[[on-window-detected]]` rules appear here automatically;
   App rules override them and replace or remove them on edit. These can be
   combined and apply to future eligible windows, before custom window-detection
@@ -162,7 +162,7 @@ With no daemon running, the offline editor saves to disk.
   even for closed apps. Choose **Delete** and confirm **Delete rule** to remove
   one. Use **Edit TOML** for more complex callbacks, which stay hidden here.
 
-For case-sensitive, exact launch titles, select the app in **App rules → Manage defaults** and choose a window title. For example, to keep Steam tiled but open its Friends List floating on workspace `S`:
+For case-sensitive, exact launch titles, use **Edit TOML** to set a `[window-launch]` preference. For example, to keep Steam tiled but open its Friends List floating on workspace `S`:
 
 ```toml
 [window-launch.steam."Friends List"]

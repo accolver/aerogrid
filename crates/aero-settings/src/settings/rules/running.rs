@@ -345,49 +345,23 @@ mod tests {
     }
 
     #[test]
-    fn selecting_running_titles_refreshes_and_saves_only_the_chosen_pair() {
-        use super::super::{Draft, Rules, tests::panel};
-        let rows = r#"[
-            {"app-bundle-id":"steam","app-name":"Steam","window-title":"Steam"},
-            {"app-bundle-id":"steam","app-name":"Steam","window-title":"Friends List"},
-            {"app-bundle-id":"other","app-name":"Other","window-title":"Private document"}
-        ]"#;
-        let (worker, requests) = sync_channel(1);
-        let (tx, rx) = sync_channel(1);
-        assert!(tx.try_send(Query::Apps.parse(rows)).is_ok());
-        let rules = Rules {
-            refresh: Refresh {
-                worker: Some(worker),
-                pending: Some((Instant::now(), rx)),
-                ..Default::default()
-            },
-            adding: Some(Draft {
-                id: "steam".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let mut click = panel(rules, true);
-        let mut doc = toml_edit::DocumentMut::new();
-        click(&mut doc, "Manage defaults");
-        click(&mut doc, "Steam");
-        let Ok((_, Query::Apps, reply)) = requests.try_recv() else {
-            panic!("opening the title picker should refresh")
-        };
-        assert!(reply.try_send(Query::Apps.parse(rows)).is_ok());
+    fn live_saved_rules_manage_exact_titles_without_switching_screens()
+    -> Result<(), toml_edit::TomlError> {
+        use super::super::{Rules, tests::panel};
+        let mut click = panel(Rules::default(), true);
+        let mut doc: toml_edit::DocumentMut = "[window-launch.steam.'Friends List']\nlayout='floating'\n[window-launch.steam.Steam]\nlayout='tiling'\n".parse()?;
+        let original = doc.to_string();
+        click(&mut doc, "Delete");
         click(&mut doc, "Cancel");
-        assert!(doc.is_empty());
-        click(&mut doc, "Friends List");
-        click(&mut doc, "Floating");
-        assert!(doc.is_empty());
-        click(&mut doc, "Save window rule");
+        assert_eq!(doc.to_string(), original);
+        click(&mut doc, "Delete");
+        click(&mut doc, "Delete rule");
+        assert!(doc["window-launch"]["steam"].get("Friends List").is_none());
         assert_eq!(
-            doc["window-launch"]["steam"]["Friends List"]["layout"].as_str(),
-            Some("floating")
+            doc["window-launch"]["steam"]["Steam"]["layout"].as_str(),
+            Some("tiling")
         );
-        assert!(doc["window-launch"]["steam"].get("Steam").is_none());
-        assert!(!doc.to_string().contains("Private document"));
-        assert!(!doc.contains_key("app-launch"));
+        Ok(())
     }
 
     #[test]

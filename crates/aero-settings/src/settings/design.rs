@@ -86,7 +86,33 @@ pub(super) fn bold(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).font(semibold(size))
 }
 
+#[cfg(test)]
+mod cursor_tests;
+
 pub(super) fn install(ctx: &egui::Context) {
+    // Visuals::interact_cursor only covers buttons. Use the actual hit targets
+    // for rows, checkboxes and menus too, after text/resize cursors are set.
+    ctx.on_end_pass(
+        "settings-click-cursor",
+        std::sync::Arc::new(|ctx| {
+            if ctx.output(|out| out.cursor_icon != egui::CursorIcon::Default) {
+                return;
+            }
+            let hovered = ctx.interaction_snapshot(|state| state.hovered.clone());
+            if hovered.into_iter().any(|id| {
+                ctx.read_response(id)
+                    // Modal backdrops and drag surfaces also consume clicks.
+                    .is_some_and(|r| {
+                        r.enabled()
+                            && r.hovered()
+                            && r.sense.senses_click()
+                            && !r.sense.senses_drag()
+                    })
+            }) {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }),
+    );
     let mut fonts = FontDefinitions::default();
     for (name, bytes) in [
         (

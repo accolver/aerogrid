@@ -766,9 +766,6 @@ impl Rules {
         live: bool,
         merge_defaults: bool,
     ) -> bool {
-        if live && self.browser.manage && self.scroll_to_highlighted && !self.refresh.is_pending() {
-            self.refresh.request();
-        }
         self.refresh.poll(&mut snapshot.apps);
         if self.refresh.is_pending() {
             ui.ctx()
@@ -787,15 +784,12 @@ impl Rules {
         let (edit, add_window, open_config) = ui
             .push_id("rules", |ui| {
                 ui.set_max_width(ui.available_width().min(720.0));
-                if live && !self.browser.manage {
+                if live {
                     let add = self.browser.show(ui, &view);
                     if let Some(request) = view.saved_rules(ui, &mut self.icons) {
                         self.deletion = Some(request);
                     }
                     return (None, add, false);
-                }
-                if live && ui.button("←  Back to running windows").clicked() {
-                    self.browser.manage = false;
                 }
                 let edit = view.page(
                     ui,
