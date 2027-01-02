@@ -62,12 +62,16 @@ test('KWin pairs across windows without inferring modifiers', () => {
             win[name] = { connect(fn) { this.emit = fn; } };
         }
         root.trackWindow(win, false);
+        win.move = internalId === 'a';
+        win.resize = !win.move;
         win.interactiveMoveResizeStarted.emit();
+        win.move = win.resize = false;
         win.interactiveMoveResizeFinished.emit();
         win.interactiveMoveResizeFinished.emit();
     }
     assert.deepEqual(frames.map(f => f.gesture_id), [1,1,2,2]);
     assert.ok(frames.every(f => !('alt_move_start' in f)));
+    assert.deepEqual(frames.filter(f => f.type === 'UserDragEnded').map(f => f.move_only), [true, false]);
 });
 
 test('KWin retires only its own listeners and ignores queued calls after retirement', () => {

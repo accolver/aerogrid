@@ -2040,6 +2040,7 @@ fn drag_abort_and_late_down_geometry_do_not_leave_manipulation_active() {
         }
         let at = h.clock.advance_ms(1);
         h.brain.push_platform_event(PlatformEvent::UserDragEnded {
+            move_only: false,
             handle,
             final_rect: start,
             pointer: None,
@@ -2074,6 +2075,7 @@ fn same_tick_bridge_replacement_commits_only_the_new_move_intent() {
             .push_platform_event(PlatformEvent::BridgeDragCancelled { at });
         h.brain.push_platform_event(press(alt));
         h.brain.push_platform_event(PlatformEvent::UserDragEnded {
+            move_only: false,
             handle,
             final_rect: end,
             pointer: None,
@@ -2109,6 +2111,48 @@ fn same_tick_bridge_replacement_commits_only_the_new_move_intent() {
 }
 
 #[test]
+fn kwin_tab_move_preserves_split_but_edge_resize_changes_it() {
+    let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxKde, false);
+    h.spawn_window(1, 111, "Browser");
+    h.spawn_window(2, 111, "Detached tab");
+    let handle = PlatformWindowHandle(2);
+    for (move_only, final_rect, divider, [left, right]) in [
+        (true, Rect::new(181, 0, 1739, 1080), 960, [1, 2]),
+        (false, Rect::new(640, 0, 1280, 1080), 640, [1, 2]),
+        // Drop across the divider: swap occupants, preserving the custom split.
+        (true, Rect::new(0, 0, 900, 1080), 640, [2, 1]),
+    ] {
+        let at = h.clock.advance_ms(1);
+        h.brain.push_platform_event(PlatformEvent::UserDragStarted {
+            handle,
+            alt_move_start: None,
+            at,
+        });
+        h.brain.drain_all(at);
+        let at = h.clock.advance_ms(50);
+        h.brain.push_platform_event(PlatformEvent::UserDragEnded {
+            move_only,
+            handle,
+            final_rect,
+            pointer: None,
+            at,
+        });
+        h.brain.drain_all(at);
+        let world = h.brain.world();
+        world.assert_invariants(true, true);
+        for (id, rect) in [
+            (left, Rect::new(0, 0, divider, 1080)),
+            (right, Rect::new(divider, 0, 1920 - divider, 1080)),
+        ] {
+            let key = world
+                .window_by_handle(PlatformWindowHandle(id))
+                .unwrap_or_else(|| panic!("tile"));
+            assert_eq!(world.windows()[key].last_physical_rect, Some(rect));
+        }
+    }
+}
+
+#[test]
 fn stale_native_start_cannot_reopen_a_completed_gesture() {
     let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxGnome, false);
     h.spawn_window(1, 111, "Client");
@@ -2122,6 +2166,7 @@ fn stale_native_start_cannot_reopen_a_completed_gesture() {
     let at = h.clock.advance_ms(2);
     h.brain.push_platform_event(press.clone());
     h.brain.push_platform_event(PlatformEvent::UserDragEnded {
+        move_only: false,
         handle,
         final_rect: start,
         pointer: None,
@@ -2170,6 +2215,7 @@ fn x11_cancelled_minimize_does_not_commit_or_poison_the_next_drag() {
     let final_rect = Rect::new(20, 30, 1920, 1080);
     let at = h.clock.advance_ms(1);
     h.brain.push_platform_event(PlatformEvent::UserDragEnded {
+        move_only: false,
         handle,
         final_rect,
         pointer: None,
@@ -2215,6 +2261,7 @@ fn bridge_disconnect_aborts_only_the_old_grab_and_mixed_scale_drop_keeps_focus()
         .push_platform_event(PlatformEvent::BridgeDragCancelled { at: eof });
     let end = Rect::new(1920, 0, 1920, 1080);
     h.brain.push_platform_event(PlatformEvent::UserDragEnded {
+        move_only: false,
         handle,
         final_rect: end,
         pointer: None,
@@ -2311,6 +2358,7 @@ fn alt_move_waits_for_native_end_and_uses_native_cancel_frame() {
         ));
         let at = h.clock.advance_ms(10);
         h.brain.push_platform_event(PlatformEvent::UserDragEnded {
+            move_only: false,
             handle,
             final_rect: if cancelled { start } else { moved },
             pointer: None,
@@ -15620,6 +15668,7 @@ fn v04_x11_user_drag_pointer_swap_and_ungated_use_physical_preset_propagation() 
     // Shift `final_rect` only +100px right (center x=580, still in left tile!), while drop pointer
     // crossed into right tile (x=1200, y=500)!
     brain.push_platform_event(PlatformEvent::UserDragEnded {
+        move_only: false,
         handle: h_left,
         final_rect: Rect::new(100, 0, 960, 1080),
         pointer: Some(Point::new(1200, 500)),
@@ -15730,6 +15779,7 @@ fn v04_post_review_drag_hide_minimize_readonly_lock_and_minimized_floating() {
     // Stray late `UserDragEnded` arriving while `h_a` is hidden MUST NOT unhide or mutate layout!
     let t = clock.advance_ms(5);
     brain.push_platform_event(PlatformEvent::UserDragEnded {
+        move_only: false,
         handle: h_a,
         final_rect: Rect::new(100, 100, 500, 500),
         pointer: Some(Point::new(1500, 500)),
@@ -15988,6 +16038,7 @@ fn v04_post_review_drag_hide_minimize_readonly_lock_and_minimized_floating() {
         at: t,
     });
     ro_brain.push_platform_event(PlatformEvent::UserDragEnded {
+        move_only: false,
         handle: ro1,
         final_rect: Rect::new(1000, 0, 960, 1080),
         pointer: Some(Point::new(1500, 500)),

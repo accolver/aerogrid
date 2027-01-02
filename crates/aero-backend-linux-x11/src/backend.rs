@@ -3219,6 +3219,7 @@ impl X11Worker {
         let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
         let _ = self.conn.flush();
         self.emit(PlatformEvent::UserDragEnded {
+            move_only: false,
             handle: PlatformWindowHandle(u64::from(drag.window)),
             final_rect: final_visible,
             pointer: Some(pointer),
@@ -3265,6 +3266,7 @@ impl X11Worker {
         let _ = self.conn.flush();
         if emit_drag_ended {
             self.emit(PlatformEvent::UserDragEnded {
+                move_only: false,
                 handle: PlatformWindowHandle(u64::from(drag.window)),
                 final_rect: drag.start_visible_rect,
                 pointer: None,

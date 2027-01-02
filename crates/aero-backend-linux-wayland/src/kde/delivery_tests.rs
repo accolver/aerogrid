@@ -957,7 +957,7 @@ async fn lost_batch_reply_does_not_reconcile_a_drag_twice() {
         }]});
         let begin = json!({"type":"UserDragStarted","internal_id":"a","gesture_id":1});
         let end =
-            json!({"type":"UserDragEnded","internal_id":"a","gesture_id":1,"final_rect":rect});
+            json!({"type":"UserDragEnded","internal_id":"a","gesture_id":1,"move_only":true,"final_rect":rect});
         let batch = json!([snapshot, begin, {"type":"TrayAction","action":"ExitModeToMain"}]);
         events.lock().unwrap().clear();
         assert!(push(1, batch.clone()).await);
@@ -970,7 +970,7 @@ async fn lost_batch_reply_does_not_reconcile_a_drag_twice() {
                 PlatformEvent::KWinFullRefresh { live_windows, .. },
                 PlatformEvent::UserDragStarted { handle, .. },
                 PlatformEvent::TrayAction { action: aero_platform::TrayAction::ExitModeToMain, .. },
-                PlatformEvent::UserDragEnded { handle:drop_handle, final_rect, .. }
+                PlatformEvent::UserDragEnded { handle:drop_handle, final_rect, move_only:true, .. }
             ] if live_windows.len() == 1 && live_windows[0].handle == *handle
                 && handle == drop_handle && *final_rect == rect),
                 "{log:?}"
@@ -1040,7 +1040,7 @@ async fn only_a_fresh_same_script_floor_cancels_the_live_grab() {
             PlatformEvent::UserDragStarted { handle: cancelled, .. },
             PlatformEvent::BridgeReconnected { live_windows: next, .. },
             PlatformEvent::UserDragStarted { handle: fresh, .. },
-            PlatformEvent::UserDragEnded { handle: drop_handle, .. }
+            PlatformEvent::UserDragEnded { handle: drop_handle, move_only: false, .. }
         ] if first.len() == 1 && next.len() == 1 && first[0].handle == *start
             && next[0].handle == *start && start == end && end == cancelled
             && cancelled == fresh && fresh == drop_handle),

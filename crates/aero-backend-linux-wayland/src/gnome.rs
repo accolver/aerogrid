@@ -1749,6 +1749,7 @@ fn handle_gnome_incoming_msg(
                 return;
             }
             (sink)(PlatformEvent::UserDragEnded {
+                move_only: false,
                 handle: PlatformWindowHandle(window_id),
                 final_rect,
                 pointer,

@@ -2100,6 +2100,7 @@ unsafe extern "system" fn win_event_proc(
                         && let Some(final_rect) = visible_window_rect(hwnd)
                     {
                         let _ = state.event_tx.try_send(PlatformEvent::UserDragEnded {
+                            move_only: false,
                             handle: PlatformWindowHandle(raw_handle),
                             final_rect,
                             pointer: get_cursor_position(),

@@ -2494,6 +2494,7 @@ impl DaemonBrain {
                 }
             }
             PlatformEvent::UserDragEnded {
+                move_only,
                 handle,
                 final_rect,
                 pointer,
@@ -2506,7 +2507,7 @@ impl DaemonBrain {
                     drag.handle == handle && drag.native_start.is_some_and(|start| start <= at)
                 }) && self.geometry_fsm.on_user_drag_ended(handle, final_rect)
                 {
-                    self.commit_user_drag(handle, final_rect, pointer);
+                    self.commit_user_drag(handle, final_rect, pointer, move_only);
                 }
             }
             PlatformEvent::ExternalDesktopSwitchRequested { workspace, at } => {
@@ -4372,7 +4373,7 @@ impl DaemonBrain {
         self.option_press = m.alt.then_some(m.press);
         self.begin_user_drag_tracking(handle, Some(rect), Some(m.start));
         let _ = self.geometry_fsm.finish_user_manipulating(handle, rect);
-        self.commit_user_drag(handle, rect, Some(point));
+        self.commit_user_drag(handle, rect, Some(point), false);
         true
     }
 
@@ -4466,7 +4467,7 @@ impl DaemonBrain {
             let _ = self
                 .geometry_fsm
                 .finish_user_manipulating(drag_handle, final_rect);
-            self.commit_user_drag(drag_handle, final_rect, Some(point));
+            self.commit_user_drag(drag_handle, final_rect, Some(point), false);
             return;
         }
 
@@ -5438,7 +5439,7 @@ impl DaemonBrain {
                     self.begin_user_drag_tracking(handle, Some(rect), baseline);
                 }
                 GeometryObservationAction::CommitUserDrag { final_rect } => {
-                    self.commit_user_drag(handle, final_rect, None);
+                    self.commit_user_drag(handle, final_rect, None, false);
                 }
                 GeometryObservationAction::TriggerRelayout => {
                     if let Some(wk) = self.world.window_by_handle(handle) {
@@ -5732,6 +5733,7 @@ impl DaemonBrain {
         handle: PlatformWindowHandle,
         final_rect: Rect,
         drop_point: Option<Point>,
+        move_only: bool,
     ) {
         let drag = self.active_user_drag.take_if(|d| d.handle == handle);
         let Some(wk) = self.world.window_by_handle(handle) else {
@@ -5755,7 +5757,7 @@ impl DaemonBrain {
             }
             WindowPlacement::Tiling { .. } => {
                 if let Some(drag) = drag {
-                    self.apply_tiling_user_drag(wk, &drag, final_rect, drop_point);
+                    self.apply_tiling_user_drag(wk, &drag, final_rect, drop_point, move_only);
                 }
                 let _ = self.last_dispatched_rects.remove(&handle);
                 self.emit_layout_plan();
@@ -5771,6 +5773,7 @@ impl DaemonBrain {
         drag: &ActiveUserDrag,
         final_rect: Rect,
         drop_point: Option<Point>,
+        move_only: bool,
     ) {
         let unit_scale = self
             .world
@@ -5788,7 +5791,7 @@ impl DaemonBrain {
         let dh = final_rect.height.saturating_sub(drag.start_rect.height);
         let resized = dw.abs() > thresh || dh.abs() > thresh;
 
-        if resized && !drag.skip_resize {
+        if resized && !move_only && !drag.skip_resize {
             // Independent 4-edge multi-level drag-resize (`C2`, `H1`, `resizeWithMouse.swift:67`).
             let left_delta = drag.start_rect.x.saturating_sub(final_rect.x);
             let right_delta = final_rect.right().saturating_sub(drag.start_rect.right());

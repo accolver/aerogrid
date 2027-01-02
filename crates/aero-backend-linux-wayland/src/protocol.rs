@@ -547,6 +547,8 @@ pub enum KWinBridgeEvent {
         gesture_id: Option<u64>,
     },
     UserDragEnded {
+        #[serde(default)]
+        move_only: bool,
         internal_id: String,
         gesture_id: Option<u64>,
         final_rect: Rect,

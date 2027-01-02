@@ -2036,6 +2036,7 @@ fn reduce_kwin_event(
             }
         }
         KWinBridgeEvent::UserDragEnded {
+            move_only,
             internal_id,
             gesture_id,
             final_rect,
@@ -2046,6 +2047,7 @@ fn reduce_kwin_event(
             };
             if g.gestures.finish(handle, gesture_id) {
                 out.push(PlatformEvent::UserDragEnded {
+                    move_only,
                     handle,
                     final_rect,
                     pointer: None,

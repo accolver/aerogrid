@@ -773,6 +773,9 @@ pub enum PlatformEvent {
     },
     UserDragEnded {
         handle: PlatformWindowHandle,
+        /// A confirmed native move, even if the client changed size during the grab.
+        #[serde(default)]
+        move_only: bool,
         final_rect: Rect,
         #[serde(default)]
         pointer: Option<Point>,

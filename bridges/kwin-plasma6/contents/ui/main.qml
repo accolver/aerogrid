@@ -762,8 +762,11 @@ Item {
         };
         listen(win.minimizedChanged, registration.observeMinimized);
         let grab = 0;
+        let moveOnly = false;
         listen(win.interactiveMoveResizeStarted, () => {
             if (!win.deleted) {
+                // KWin clears both flags before finish. A detached tab can grow mid-move.
+                moveOnly = win.move === true && win.resize === false;
                 grab = ++root.gestureSerial;
                 registration.lastGrab = grab;
                 registration.pulsing = false;
@@ -774,6 +777,7 @@ Item {
             if (!win.deleted && grab !== 0) {
                 root.queueEvent({
                     type: "UserDragEnded",
+                    move_only: moveOnly,
                     gesture_id: grab,
                     internal_id: id,
                     final_rect: root.roundRect(win.frameGeometry)
