@@ -21,6 +21,16 @@ Every AI coding assistant working in this repository **must** read this file fir
    - Deliver in strict milestone order: **`v0.1.0` Pure Core → `v0.2.0`/`v0.3.0` macOS → `v0.4.0`/`v0.5.0` Linux → `v0.6.0`/`v0.7.0` Windows → `v0.8.0` Hardening → `v1.0.0` GA**, while keeping workspace pure crates compiling and passing on all 3 OSes on every PR.
    - `nikitabobko/AeroSpace` (`a35cf19`) is our behavioral oracle for `~/.aerospace.toml`, CLI flags, embedded shell grammar, exit codes (`0` = ok/true, `1` = false, `2` = error), and tree semantics. **Never silently diverge from upstream:** any intentional improvement MUST be recorded in `TDD.md §1.3` (L3 Differential Oracle Allowlist) with rationale and tests.
 
+### 1.1 Keep the CLI and MCP server in sync
+
+**Every user-facing change must include CLI and MCP coverage in the same PR.** This includes new features, Settings controls, config keys, platform capabilities, changed defaults, fixes, deprecations and removals. Before implementation, identify how a person or agent will discover, inspect, change and verify the affected behavior. Reuse an existing command or configuration workflow when it already covers the feature.
+
+- **CLI:** Keep `CmdKind::ALL`, parsing, aliases, usage text and format variables in `aero-cli-args` aligned with daemon behavior and `aerogrid --help`. Preserve existing flags, exit codes, JSON fields and types. Document migration steps for any intentional breaking change.
+- **Agent CLI and MCP:** Maintain the shared catalog and handlers in `crates/aero-daemon/src/agent/`. Keep `aerogrid agent commands`, `agent tools` and `agent call` consistent with MCP `tools/list` and `tools/call`, including names, descriptions, schemas, defaults, results and errors. Reuse the real CLI parser, authenticated IPC and configuration pipeline. Never add a parallel implementation of desktop behavior.
+- **Permissions:** Classify every command explicitly in `agent/tools.rs`. Keep inspection as the default and enforce the same permissions during discovery and invocation. Review indirect effects through hooks, bindings, `eval` and reload. Document and test intentional exclusions (such as streaming, host-only or config-only operations) in `TDD.md §5.3` and [docs/agents.md](./docs/agents.md).
+- **Configuration:** Verify new settings can be inspected, validated across all five profiles, previewed, saved and reloaded where applicable. Preserve revision checks, atomic writes, legacy-file protections and secret handling.
+- **Documentation:** Update affected help, examples and [docs/agents.md](./docs/agents.md) alongside the code. Update `TDD.md` for contract changes and `README.md` for capability or setup changes. Derive inventories from the shared catalog where possible.
+
 ---
 
 ## 2. Testing & Automated Verification Policy
@@ -43,6 +53,8 @@ No feature, command, config key, heuristic, protocol field, or bug fix is comple
 - **L2 (Unit, Golden Snapshots & Offline Dump Corpora):**
   - Config keys/diagnostics/overlays → `aero-config` tests across all **5 synthesized profiles** (`macos`, `linux/x11`, `linux/gnome`, `linux/kde`, `windows`) + `insta` snapshots.
   - CLI args, embedded shell, `--format`/`--json`/`--count` → `aero-cli-args` & end-to-end command tests.
+  - CLI/MCP changes → extend `crates/aero-daemon/tests/agent.rs` and affected CLI tests. Exercise real discovery and invocation, successful results and resulting state, invalid arguments, and denied calls under insufficient permissions. Verify disabled tools are absent from `tools/list` and cannot be called by name.
+  - Run `cargo test -p aero-cli` on each affected platform and `cargo test -p aero-daemon --test agent` on Unix. Build the CLI and matching host, then run `python3 tests/e2e/agent_stdio.py <path-to-aerogrid>` on each affected platform. See [the agent guide](./docs/agents.md) for build and launch details.
   - Window classification rules/quirks → add a sanitized real-app dump fixture to `fixtures/{ax,x11,wayland,win32}-dumps/` tested in `aero-classify`.
   - GNOME/KDE bridge scripts → ESLint + GNOME `shexli`.
 - **L3 (Upstream Differential Oracle):** Any change to `aero-core`, `aero-config`, or `aero-cli-args` MUST pass the macOS upstream differential oracle with zero unallowlisted divergences.
@@ -171,6 +183,7 @@ Work in **small, vertical, milestone-scoped slices**. Before declaring any imple
    - `cargo machete` (zero unused dependencies)
    - Zero unapproved `unsafe` blocks or `// SAST-ALLOW(...)` bypasses; every `unsafe` has a `// SAFETY:` comment.
 3. **Real-Path Verification:**
+   - CLI and MCP coverage (§1.1) verified. In the PR or handoff, identify the commands/tools or config workflow covering the change, test results, and any intentional exclusions. If neither interface is affected, state why.
    - L1 `proptest` invariants (`I1`–`I10`) pass.
    - L2 unit, doc, `insta` snapshots, 5-profile config tests, and `aero-classify` dump fixtures pass (`eslint` + `shexli` if `bridges/` touched).
    - L3 upstream differential oracle passes (if `aero-core`/`aero-config`/`aero-cli-args` touched).
