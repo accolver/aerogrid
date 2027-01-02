@@ -22,6 +22,7 @@ fuzz_target!(|data: &[u8]| {
         };
         let opts = ParseOptions {
             active_profile,
+            merge_defaults: selector & 0x20 != 0,
             inherited_env,
             running_experimental_native_tabs: running_tabs,
         };

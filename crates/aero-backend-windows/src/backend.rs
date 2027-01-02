@@ -1260,6 +1260,7 @@ fn window_creation_info_from_enumerated(
         app_name,
         title: win.title.clone(),
         frame,
+        is_rule_float: false,
         is_floating_default: matches!(decision, WindowDecision::Float | WindowDecision::Popup),
         is_native_fullscreen: classification.is_fullscreen,
         is_minimized: win.snapshot.iconic,

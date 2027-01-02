@@ -154,6 +154,7 @@ pub fn classify_gnome_wire_window(w: &GnomeWindowWire) -> Option<WindowCreationI
         title: w.title.clone(),
         frame: w.frame,
         is_floating_default,
+        is_rule_float: false,
         is_native_fullscreen: cls.is_fullscreen || w.is_fullscreen,
         is_minimized: w.is_minimized && w.hidden_by_aerogrid != Some(true),
         is_app_hidden: false,
@@ -266,6 +267,7 @@ pub(crate) fn classify_kde_with_extensions(
         title: w.title.clone(),
         frame: w.frame,
         is_floating_default,
+        is_rule_float: cls.is_rule_float,
         is_native_fullscreen: cls.is_fullscreen || w.full_screen,
         is_minimized: w.minimized && w.hidden_by_aerogrid != Some(true),
         is_app_hidden: false,
@@ -559,6 +561,24 @@ mod tests {
         assert!(info.is_native_fullscreen && info.is_floating_default);
         w.popup_window = true;
         assert!(classify(&w).is_none());
+    }
+
+    #[test]
+    fn kde_dialog_evidence_excludes_steam_from_title_overrides() {
+        let mut w = kde_window();
+        w.internal_window = false;
+        w.resource_class = "steam".into();
+        w.title = "Friends List".into();
+        w.frame = Rect::new(0, 0, 500, 700);
+        let handle = PlatformWindowHandle(1);
+        assert!(
+            classify_kde_wire_window(handle, &w)
+                .expect("friends")
+                .is_rule_float
+        );
+        w.dialog = true;
+        let modal = classify_kde_wire_window(handle, &w).expect("modal");
+        assert!(modal.is_floating_default && !modal.is_rule_float);
     }
 
     #[test]

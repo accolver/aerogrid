@@ -1131,6 +1131,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             app_name: win.app_name.clone(),
             title: win.title.clone(),
             frame: win.frame,
+            is_rule_float: false,
             is_floating_default: matches!(classification.base_decision, WindowDecision::Float),
             is_native_fullscreen: matches!(
                 classification.native_state,

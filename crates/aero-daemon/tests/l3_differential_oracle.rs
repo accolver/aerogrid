@@ -208,6 +208,7 @@ fn seed_scenario_windows(
                 app_name: "OracleApp".to_owned(),
                 title,
                 frame,
+                is_rule_float: false,
                 is_floating_default: w.floating.unwrap_or(false),
                 is_native_fullscreen: false,
                 is_minimized: false,

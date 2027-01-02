@@ -548,6 +548,9 @@ pub struct WindowCreationInfo {
     pub title: String,
     pub frame: Rect,
     pub is_floating_default: bool,
+    /// Otherwise tileable window floated solely by a classifier preference.
+    #[serde(default)]
+    pub is_rule_float: bool,
     pub is_native_fullscreen: bool,
     pub is_minimized: bool,
     /// True when the owning application is natively hidden (macOS `Cmd+H`) and not auto-unhidden.

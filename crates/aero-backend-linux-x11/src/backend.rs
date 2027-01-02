@@ -1149,6 +1149,7 @@ fn register_inspected_window(
         app_name: info.app_name.clone(),
         title: info.title.clone(),
         frame: info.visible_rect,
+        is_rule_float: false,
         is_floating_default: is_floating,
         is_native_fullscreen: info.classification.is_fullscreen,
         is_minimized,

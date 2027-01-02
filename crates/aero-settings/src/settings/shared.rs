@@ -45,7 +45,7 @@ fn changes<'a>(
         .map(|(key, _)| key)
         .collect::<std::collections::BTreeSet<_>>();
     for key in keys {
-        if path.is_empty() && matches!(key, "os" | "app-launch") {
+        if path.is_empty() && matches!(key, "os" | "app-launch" | "window-launch") {
             continue;
         }
         path.push(key);
@@ -112,11 +112,11 @@ fn overlay_table_into(view: &mut DocumentMut, table: &dyn TableLike, is_os_layer
         if is_os_layer {
             match key {
                 "x11" | "wayland" | "gnome" | "kde" | "mode" | "key-mapping" | "app-launch"
-                | "on-window-detected" | "config-version" | "hide-strategy" | "hotkey-backend"
-                | "mask-key-vk" | "modal-overlay" | "os" => continue,
+                | "window-launch" | "on-window-detected" | "config-version" | "hide-strategy"
+                | "hotkey-backend" | "mask-key-vk" | "modal-overlay" | "os" => continue,
                 _ => {}
             }
-        } else if matches!(key, "os" | "app-launch" | "mode") {
+        } else if matches!(key, "os" | "app-launch" | "window-launch" | "mode") {
             continue;
         }
         match key {

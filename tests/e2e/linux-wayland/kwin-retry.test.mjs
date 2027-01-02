@@ -1050,6 +1050,16 @@ function fixture({root = {}, modalOverlay = {visible: true}} = {}) {
     return {root, sent, pollCall, eventBatchTimer, context};
 }
 
+test('KWin reports a modal normal window as a dialog, not a title-rule candidate', () => {
+    const {root, track} = minimizeFixture();
+    const win = track('steam');
+    Object.assign(win, {normalWindow: true, dialog: false, transient: false,
+        resourceClass: 'steam', caption: 'Friends List', modal: true});
+    assert.equal(root.snapshotWindow(win).dialog, true);
+    win.modal = false;
+    assert.equal(root.snapshotWindow(win).dialog, false);
+});
+
 test('KWin swaps the last two of seven tiles despite a 500px minimum (#351)', () => {
     const {root, track, events} = minimizeFixture();
     const origins = [0, 492, 984, 1476, 1967, 2458, 2949];

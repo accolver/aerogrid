@@ -1,6 +1,10 @@
 //! Launch preferences for the settings page and the focused tray editor.
 mod custom;
 mod running;
+mod windows;
+
+use aero_config::WindowLaunchRule;
+use aero_daemon::app_rules::config::window as storage;
 
 use aero_daemon::app_rules::config;
 use aero_daemon::desktop::{
@@ -16,7 +20,7 @@ pub(super) use config::callback_workspaces;
 use config::{Rule, active_scope, effective, ids, label, write};
 
 pub(super) fn count(doc: &DocumentMut) -> usize {
-    ids(doc).len()
+    ids(doc).len() + storage::count(doc)
 }
 
 const MAX_CACHED_ICONS: usize = 128;
@@ -37,6 +41,7 @@ fn running_apps_menu_height(ctx: &egui::Context) -> f32 {
 #[derive(Default)]
 pub(super) struct Rules {
     adding: Option<Draft>,
+    window: Option<windows::Draft>,
     refresh: running::Refresh,
     highlighted: Option<String>,
     scroll_to_highlighted: bool,
@@ -49,7 +54,8 @@ impl std::fmt::Debug for Rules {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Rules")
             .field("adding", &self.adding)
-            .field("refresh", &self.refresh)
+            .field("editing_window", &self.window.is_some())
+            .field("refresh_pending", &self.refresh.is_pending())
             .field("highlighted", &self.highlighted)
             .field("scroll_to_highlighted", &self.scroll_to_highlighted)
             .field("invalid_table", &self.invalid_table)
@@ -149,12 +155,19 @@ struct Draft {
     rule: Rule,
 }
 
+enum Edit {
+    App(String, Rule),
+    Window(String, String, Option<WindowLaunchRule>),
+}
+
 struct View<'a> {
     doc: &'a DocumentMut,
     snapshot: &'a Snapshot,
     merge_defaults: bool,
     callbacks: config::Callbacks<'a>,
     refresh: Option<&'a mut running::Refresh>,
+    saved: &'a windows::Groups,
+    window: &'a mut Option<windows::Draft>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -404,7 +417,9 @@ impl View<'_> {
         });
     }
 
-    fn add(&mut self, ui: &mut egui::Ui, draft: &mut Draft) -> Option<bool> {
+    fn add(&mut self, ui: &mut egui::Ui, adding: &mut Option<Draft>) -> Option<Edit> {
+        let draft = adding.as_mut()?;
+        let previous_id = draft.id.clone();
         ui.horizontal(|ui| {
             ui.label("Application");
             let loading = self
@@ -467,29 +482,36 @@ impl View<'_> {
                     .desired_width(320.0),
             );
         });
-        self.controls(ui, &mut draft.rule);
+        if draft.id != previous_id {
+            self.window.take_if(|window| window.id == previous_id);
+        }
         let duplicate = ids(self.doc).contains(&draft.id.as_str());
+        let valid_id = !draft.id.trim().is_empty() && !draft.id.chars().any(char::is_control);
+        if valid_id {
+            let edit = self.window_rules(ui, &draft.id);
+            if edit.is_some() || self.editing_window(&draft.id) {
+                return edit;
+            }
+        }
+        self.controls(ui, &mut draft.rule);
         let empty = draft.rule == Rule::default();
         if duplicate {
             ui.label("This app already has a rule. Edit it below.");
         } else if empty {
             ui.label("Turn on Start floating or choose a workspace.");
         }
-        let valid = !duplicate
-            && !empty
-            && !draft.id.trim().is_empty()
-            && !draft.id.chars().any(char::is_control);
+        let valid = valid_id && !duplicate && !empty;
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(valid, egui::Button::new("Add rule"))
                 .clicked()
             {
-                Some(true)
-            } else if ui.button("Cancel").clicked() {
-                Some(false)
-            } else {
-                None
+                return adding.take().map(|draft| Edit::App(draft.id, draft.rule));
             }
+            if ui.button("Cancel").clicked() {
+                *adding = None;
+            }
+            None
         })
         .inner
     }
@@ -576,7 +598,7 @@ impl View<'_> {
         highlighted: Option<&str>,
         scroll_to_highlighted: &mut bool,
         icons: &mut HashMap<String, Option<egui::TextureHandle>>,
-    ) -> Option<(String, Rule)> {
+    ) -> Option<Edit> {
         ui.set_max_width(ui.available_width().min(644.0));
         ui.spacing_mut().interact_size.y = 26.0;
         ui.colored_label(
@@ -599,28 +621,20 @@ impl View<'_> {
                 }
             });
         });
-        if let Some(draft) = adding
-            && let Some(commit) = design::card(ui)
+        if adding.is_some()
+            && let Some(edit) = design::card(ui)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.push_id("new", |ui| self.add(ui, draft)).inner
+                    ui.push_id("new", |ui| self.add(ui, adding)).inner
                 })
                 .inner
         {
-            let edit = commit.then(|| (draft.id.clone(), draft.rule.clone()));
             *adding = None;
-            if edit.is_some() {
-                return edit;
-            }
+            return Some(edit);
         }
         ui.add_space(5.0);
         let existing = ids(self.doc);
-        let mut apps = existing.clone();
-        if let Some(hi) = highlighted
-            && !apps.contains(&hi)
-        {
-            apps.insert(0, hi);
-        }
+        let apps = windows::app_ids(&existing, self.saved, highlighted);
         prune_icon_cache(icons, &apps);
         let edit = design::card(ui)
             .inner_margin(0)
@@ -662,14 +676,23 @@ impl View<'_> {
                         *scroll_to_highlighted = false;
                     }
                     if let Some(rule) = edit {
-                        return Some((id.to_owned(), rule));
+                        return Some(Edit::App(id.to_owned(), rule));
+                    }
+                    if adding.as_ref().is_some_and(|draft| draft.id == id) {
+                        continue;
+                    }
+                    if let Some(edit) = egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(18, 6))
+                        .show(ui, |ui| self.window_rules(ui, id)).inner
+                    {
+                        return Some(edit);
                     }
                 }
                 None
             })
             .inner;
         ui.add_space(10.0);
-        ui.colored_label(design::muted(ui), "“Current” uses the workspace you’re on at launch. Turn off Float and choose Current to clear the rule. Edits apply across operating systems.");
+        ui.colored_label(design::muted(ui), "“Current” uses the workspace you’re on at launch. Turn off Float and choose Current to clear only the app rule. Edits apply across operating systems.");
         edit
     }
 }
@@ -709,6 +732,7 @@ fn remove_button(ui: &mut egui::Ui, id: &str) -> bool {
 impl Rules {
     pub(super) fn reset_apps(&mut self) {
         self.refresh.invalidate();
+        self.window = None;
     }
 
     pub(super) fn ui(
@@ -719,14 +743,24 @@ impl Rules {
         live: bool,
         merge_defaults: bool,
     ) -> bool {
+        if live && self.scroll_to_highlighted && !self.refresh.is_pending() {
+            self.refresh.request();
+        }
         self.refresh.poll(&mut snapshot.apps);
+        if self.refresh.is_pending() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(30));
+        }
         let mut view = View {
             doc,
             snapshot,
             merge_defaults,
             refresh: live.then_some(&mut self.refresh),
             callbacks: config::callbacks(doc),
+            saved: &windows::groups(storage::all(doc, snapshot.profile)),
+            window: &mut self.window,
         };
+        view.discard_stale_window_draft();
         let (edit, open_config) = ui
             .push_id("rules", |ui| {
                 let edit = view.page(
@@ -739,15 +773,22 @@ impl Rules {
                 (edit, view.custom_rules(ui, &mut self.show_guide))
             })
             .inner;
-        if let Some((id, rule)) = edit {
-            self.invalid_table = id.trim().is_empty()
-                || id.chars().any(char::is_control)
-                || write(doc, &id, &rule).is_none();
+        if let Some(edit) = edit {
+            self.invalid_table = match edit {
+                Edit::App(id, rule) => {
+                    id.trim().is_empty()
+                        || id.chars().any(char::is_control)
+                        || write(doc, &id, &rule).is_none()
+                }
+                Edit::Window(id, title, rule) => {
+                    storage::write(doc, &id, &title, rule.as_ref()).is_none()
+                }
+            };
         }
         if self.invalid_table {
             ui.colored_label(
                 ui.visuals().error_fg_color,
-                "Check the app ID and app-launch table in your configuration.",
+                "Check the app ID, title and app-launch or window-launch table in your configuration.",
             );
         }
         open_config
@@ -779,6 +820,163 @@ run = 'layout floating'
 "
         .parse()?;
         assert_eq!(count(&doc), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn count_includes_distinct_titles_even_without_an_app_rule() -> Result<(), toml_edit::TomlError>
+    {
+        let doc: DocumentMut = r"[app-launch.steam]
+floating = true
+[window-launch.steam.Steam]
+layout = 'default'
+[window-launch.steam.'Friends List']
+layout = 'floating'
+[os.linux.window-launch.steam.Steam]
+layout = 'tiling'
+[window-launch.other.Steam]
+layout = 'default'"
+            .parse()?;
+        assert_eq!(count(&doc), 4);
+        Ok(())
+    }
+
+    pub(super) fn panel(mut rules: Rules, live: bool) -> impl FnMut(&mut DocumentMut, &str) {
+        let mut snapshot = Snapshot {
+            profile: aero_config::TargetProfile::LinuxKde,
+            path: None,
+            explicit: true,
+            native_tabs: false,
+            workspaces: vec!["M".into()],
+            monitors: Vec::new(),
+            apps: Vec::new(),
+            focus_app: None,
+            open_app_rules: false,
+        };
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        move |doc: &mut DocumentMut, text: &str| {
+            let mut render = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let _ = rules.ui(ui, doc, &mut snapshot, live, false);
+                        });
+                    },
+                )
+            };
+            let _ = render(vec![]);
+            let pos = render(vec![])
+                .shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => {
+                        Some(t.pos + t.galley.rect.center().to_vec2())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {text}"));
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            let _ = render(vec![
+                egui::Event::PointerMoved(pos),
+                button(true),
+                button(false),
+            ]);
+        }
+    }
+
+    #[test]
+    fn title_only_app_can_add_app_rule_without_overwriting_title()
+    -> Result<(), toml_edit::TomlError> {
+        let mut doc: DocumentMut = r"[window-launch.steam.Steam]
+layout = 'tiling'"
+            .parse()?;
+        let mut click = panel(
+            Rules {
+                adding: Some(Draft {
+                    id: "steam".into(),
+                    rule: Rule {
+                        floating: true,
+                        workspace: None,
+                    },
+                }),
+                ..Default::default()
+            },
+            false,
+        );
+        click(&mut doc, "Add rule");
+        assert_eq!(doc["app-launch"]["steam"]["floating"].as_bool(), Some(true));
+        assert_eq!(
+            doc["window-launch"]["steam"]["Steam"]["layout"].as_str(),
+            Some("tiling")
+        );
+        assert_eq!(count(&doc), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn changing_the_document_discards_the_old_title_draft() -> Result<(), toml_edit::TomlError> {
+        let mut doc: DocumentMut =
+            "[window-launch.steam.'Friends List']\nlayout = 'tiling'".parse()?;
+        let mut click = panel(Rules::default(), false);
+        click(&mut doc, "Friends List");
+        click(&mut doc, "Floating");
+        doc["window-launch"]["steam"]["Friends List"]["workspace"] = toml_edit::value("M");
+        click(&mut doc, "+ Window rule");
+        assert_eq!(
+            doc["window-launch"]["steam"]["Friends List"]["workspace"].as_str(),
+            Some("M")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn saved_title_only_app_can_be_edited_and_removed_offline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut doc: DocumentMut = r"config-version = 2
+[window-launch.steam.'Friends List']
+layout = 'floating'
+workspace = 'M'"
+            .parse()?;
+        let mut click = panel(Rules::default(), false);
+        click(&mut doc, "Friends List");
+        click(&mut doc, "Tiled");
+        click(&mut doc, "Save window rule");
+        assert_eq!(
+            doc["window-launch"]["steam"]["Friends List"]["layout"].as_str(),
+            Some("tiling")
+        );
+        assert_eq!(
+            doc["window-launch"]["steam"]["Friends List"]["workspace"].as_str(),
+            Some("M")
+        );
+        assert!(!doc.contains_key("app-launch"));
+        click(&mut doc, "Friends List");
+        click(&mut doc, "Default");
+        click(&mut doc, "M");
+        click(&mut doc, "Current workspace");
+        click(&mut doc, "Save window rule");
+        assert_eq!(
+            doc["window-launch"]["steam"]["Friends List"]["layout"].as_str(),
+            Some("default")
+        );
+        assert!(
+            doc["window-launch"]["steam"]["Friends List"]
+                .get("workspace")
+                .is_none()
+        );
+        click(&mut doc, "Friends List");
+        click(&mut doc, "Remove window rule");
+        assert_eq!(count(&doc), 0);
         Ok(())
     }
 

@@ -196,6 +196,17 @@ fn destinations(doc: &DocumentMut, scope: &[&str]) -> Vec<String> {
                 }
             }
         }
+        if let Some(apps) = get(doc, &path(layer, "window-launch")).and_then(Item::as_table_like) {
+            for (_, titles) in apps.iter() {
+                if let Some(rules) = titles.as_table_like() {
+                    for (_, rule) in rules.iter() {
+                        if let Some(id) = rule.get("workspace").and_then(Item::as_str) {
+                            add(id);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(apps) = get(doc, &path(layer, "app-launch")).and_then(Item::as_table_like) {
             for (_, rule) in apps.iter() {
                 if let Some(id) = rule.get("workspace").and_then(Item::as_str) {
@@ -247,6 +258,17 @@ fn label_overrides_are_literal_and_do_not_rename_workspaces() -> Result<(), toml
     assert_eq!(entries(&doc, scope, LABELS)["M.1"].as_str(), Some(""));
     assert_eq!(entries(&doc, &[], LABELS)["M.1"].as_str(), Some("Music"));
     assert_eq!(destinations(&doc, scope), ["M.1"]);
+    Ok(())
+}
+
+#[test]
+fn exact_window_workspaces_are_picker_destinations() -> Result<(), toml_edit::TomlError> {
+    let doc: DocumentMut = r"[window-launch.steam.'Friends List']
+layout = 'floating'
+workspace = 'Social'
+"
+    .parse()?;
+    assert_eq!(destinations(&doc, &["os", "windows"]), ["Social"]);
     Ok(())
 }
 

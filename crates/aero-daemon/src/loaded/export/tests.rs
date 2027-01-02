@@ -166,6 +166,7 @@ fn window(id: u32) -> WindowCreationInfo {
         app_name: "private".into(),
         title: "private".into(),
         frame: Rect::new(0, 0, 800, 600),
+        is_rule_float: false,
         is_floating_default: false,
         is_native_fullscreen: false,
         is_minimized: false,

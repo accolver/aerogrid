@@ -567,7 +567,8 @@ Item {
             desktop_file_name: win.desktopFileName ? String(win.desktopFileName) : "",
             title: win.caption ? String(win.caption) : "",
             normal_window: Boolean(win.normalWindow),
-            dialog: Boolean(win.dialog),
+            // Modal windows can still carry the normal window type.
+            dialog: Boolean(win.dialog || win.modal),
             utility: Boolean(win.utility),
             popup_window: Boolean(win.popupWindow),
             special_window: Boolean(win.specialWindow),

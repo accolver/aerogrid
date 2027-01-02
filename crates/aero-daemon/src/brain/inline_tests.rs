@@ -50,6 +50,7 @@ fn window() -> PlatformEvent {
             app_name: "Browser".into(),
             title: "Browser".into(),
             frame: Rect::new(100, 100, 900, 700),
+            is_rule_float: false,
             is_floating_default: false,
             is_native_fullscreen: false,
             is_minimized: false,

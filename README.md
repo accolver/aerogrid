@@ -129,6 +129,16 @@ With no daemon running, the offline editor saves to disk.
   actions, and platform filters. Select **View documentation** for an example
   or open the configuration in **Edit TOML** to change the rules.
 
+For different windows of one app, select the app in **App rules** and choose a window title. For example, to keep Steam tiled but open its Friends List floating on workspace `S`:
+
+```toml
+[window-launch.steam."Friends List"]
+layout = "floating"
+workspace = "S"
+```
+
+The title must match exactly when the window opens. Windows with the same app ID and title share a rule. If the title changes later, AeroGrid won't move the window. Only saved titles go into your config, so check for private information before sharing it. A window rule replaces both app settings: `layout = "default"` uses AeroGrid's normal classification, `"tiling"` requests a tile, and omitting `workspace` uses normal placement. Remove the window rule to inherit the app settings again. Custom callbacks can still override placement.
+
 In **Settings → Workspaces**, choose a **Default screen** for each workspace.
 **Automatic** follows normal placement. A disconnected screen is remembered
 and used again when it returns. You can still move a workspace manually.

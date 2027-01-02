@@ -240,11 +240,23 @@ impl Default for WaylandWindowSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WaylandWindowClassification {
     pub base_decision: WindowDecision,
+    /// Only a soft placement preference, never a modal or constrained window.
+    #[serde(default)]
+    pub is_rule_float: bool,
     pub is_fullscreen: bool,
     pub canonical_app_id: String,
 }
 
 impl WaylandWindowClassification {
+    fn ignored(canonical_app_id: String) -> Self {
+        Self {
+            base_decision: WindowDecision::Ignore,
+            is_rule_float: false,
+            is_fullscreen: false,
+            canonical_app_id,
+        }
+    }
+
     /// Effective startup placement decision combining `base_decision` and `is_fullscreen`.
     #[must_use]
     pub const fn effective_decision(&self) -> WindowDecision {
@@ -286,11 +298,7 @@ pub fn classify_wayland_window_full(
             && snapshot.title.trim().is_empty())
         || snapshot.window_type.is_ignored_overlay()
     {
-        return WaylandWindowClassification {
-            base_decision: WindowDecision::Ignore,
-            is_fullscreen: false,
-            canonical_app_id,
-        };
+        return WaylandWindowClassification::ignored(canonical_app_id);
     }
 
     // Ignore 1×1 XWayland/helper surfaces (Steam/Chromium invisible message/helper windows).
@@ -303,11 +311,7 @@ pub fn classify_wayland_window_full(
     let explicit_1px_helper = (snapshot.frame_width == 1 && snapshot.frame_height <= 1)
         || (snapshot.frame_height == 1 && snapshot.frame_width <= 1);
     if tiny_xwayland || explicit_1px_helper {
-        return WaylandWindowClassification {
-            base_decision: WindowDecision::Ignore,
-            is_fullscreen: false,
-            canonical_app_id,
-        };
+        return WaylandWindowClassification::ignored(canonical_app_id);
     }
 
     // KDE Plasma 6 activity scoping (`v0.5.0 H10`): empty `activities` means ALL activities!
@@ -320,28 +324,17 @@ pub fn classify_wayland_window_full(
             .filter(|s| !s.is_empty())
         && !snapshot.activities.iter().any(|a| a == cur)
     {
-        return WaylandWindowClassification {
-            base_decision: WindowDecision::Ignore,
-            is_fullscreen: false,
-            canonical_app_id,
-        };
+        return WaylandWindowClassification::ignored(canonical_app_id);
     }
 
     // Plasma shell & KRunner overlays that occasionally report `normalWindow` or `Other`.
     let app_lower = canonical_app_id.to_ascii_lowercase();
     if is_plasma_shell_overlay(&app_lower, snapshot) {
-        return WaylandWindowClassification {
-            base_decision: WindowDecision::Ignore,
-            is_fullscreen: false,
-            canonical_app_id,
-        };
+        return WaylandWindowClassification::ignored(canonical_app_id);
     }
 
     // Stage 2: Default-floating heuristics (dialogs, attached sheets, transients, fixed-size, PiP).
-    let base_decision = if snapshot.is_attached_dialog
-        || (snapshot.compositor == WaylandCompositor::KdeKwin
-            && (snapshot.is_browser_extension
-                || (canonical_app_id == "steam" && snapshot.title == "Friends List")))
+    let requires_float = snapshot.is_attached_dialog
         || snapshot.is_modal
         || snapshot.is_transient
         || snapshot.window_type.is_floating_type()
@@ -350,8 +343,12 @@ pub fn classify_wayland_window_full(
         || snapshot.size_bounds.is_fixed_size()
         || is_picture_in_picture(&app_lower, snapshot)
         || (snapshot.compositor == WaylandCompositor::KdeKwin && !snapshot.is_normal_window)
-        || !matches!(snapshot.window_type, WaylandWindowType::Normal)
-    {
+        || !matches!(snapshot.window_type, WaylandWindowType::Normal);
+    let is_rule_float = !requires_float
+        && snapshot.compositor == WaylandCompositor::KdeKwin
+        && (snapshot.is_browser_extension
+            || (canonical_app_id == "steam" && snapshot.title == "Friends List"));
+    let base_decision = if requires_float || is_rule_float {
         WindowDecision::Float
     } else {
         WindowDecision::Tile
@@ -359,6 +356,7 @@ pub fn classify_wayland_window_full(
 
     WaylandWindowClassification {
         base_decision,
+        is_rule_float,
         is_fullscreen: snapshot.is_fullscreen,
         canonical_app_id,
     }
@@ -412,6 +410,51 @@ fn is_picture_in_picture(app_lower: &str, snapshot: &WaylandWindowSnapshot) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_rules_cannot_force_a_dialog_or_fixed_window_into_tiling() {
+        let friends = WaylandWindowSnapshot {
+            compositor: WaylandCompositor::KdeKwin,
+            app_id: "steam".into(),
+            title: "Friends List".into(),
+            ..Default::default()
+        };
+        assert!(classify_wayland_window_full(&friends).is_rule_float);
+        for mut snapshot in [
+            WaylandWindowSnapshot {
+                is_modal: true,
+                ..friends.clone()
+            },
+            WaylandWindowSnapshot {
+                is_transient: true,
+                ..friends.clone()
+            },
+            WaylandWindowSnapshot {
+                allows_resize: false,
+                ..friends.clone()
+            },
+            WaylandWindowSnapshot {
+                window_type: WaylandWindowType::Dialog,
+                ..friends.clone()
+            },
+            WaylandWindowSnapshot {
+                size_bounds: WaylandSizeBounds {
+                    min_width: Some(500),
+                    max_width: Some(500),
+                    min_height: Some(400),
+                    max_height: Some(400),
+                },
+                ..friends
+            },
+        ] {
+            for extension in [false, true] {
+                snapshot.is_browser_extension = extension;
+                let result = classify_wayland_window_full(&snapshot);
+                assert_eq!(result.base_decision, WindowDecision::Float);
+                assert!(!result.is_rule_float);
+            }
+        }
+    }
 
     #[test]
     fn steam_friends_does_not_float_other_normal_windows() {

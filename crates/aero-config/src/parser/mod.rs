@@ -30,7 +30,8 @@ use crate::schema::{
     AppLaunchRule, ConfigVersion, DefaultAccordionOrientationConfig, DefaultRootLayoutConfig,
     DefaultRootOrientationConfig, ExecConfig, FocusFollowsMouseConfig, IpcConfig, KdeConfig,
     LinuxConfig, NewWindowPlacementConfig, ParseConfigResult, ParseOptions, SourceSpan,
-    SynthesizedConfig, TargetProfile, WindowDetectedCallback, WindowDetectedMatcher, WindowsConfig,
+    SynthesizedConfig, TargetProfile, WindowDetectedCallback, WindowDetectedMatcher,
+    WindowLaunchRule, WindowsConfig,
 };
 
 const ROOT_KEYS: &[&str] = &[
@@ -56,6 +57,7 @@ const ROOT_KEYS: &[&str] = &[
     "workspace-labels",
     "workspace-default-monitor",
     "app-launch",
+    "window-launch",
     "workspace-to-monitor-force-assignment",
     "gaps",
     "focus-follows-mouse",
@@ -91,6 +93,7 @@ const OVERLAY_COMMON_KEYS: &[&str] = &[
     "workspace-labels",
     "workspace-default-monitor",
     "app-launch",
+    "window-launch",
     "workspace-to-monitor-force-assignment",
     "gaps",
     "focus-follows-mouse",
@@ -153,6 +156,7 @@ struct RawLayerPatch {
     workspace_labels: BTreeMap<String, String>,
     workspace_default_monitor: BTreeMap<LogicalWorkspaceName, String>,
     app_launch: BTreeMap<String, AppLaunchRule>,
+    window_launch: BTreeMap<String, BTreeMap<String, WindowLaunchRule>>,
     workspace_to_monitor_force_assignment:
         Option<BTreeMap<LogicalWorkspaceName, Vec<MonitorDescription>>>,
     gaps: Option<GapsPatch>,
@@ -579,6 +583,7 @@ fn parse_common_field(
             patch.workspace_default_monitor = fields::parse_workspace_defaults(val, bt, ctx);
         }
         "app-launch" => patch.app_launch = parse_app_launch(val, bt, ctx),
+        "window-launch" => patch.window_launch = fields::parse_window_launch(val, bt, ctx),
         "workspace-to-monitor-force-assignment" => {
             patch.workspace_to_monitor_force_assignment =
                 parse_workspace_to_monitor_assignment(val, bt, ctx);
@@ -1019,6 +1024,12 @@ fn apply_scalar_and_table_fields(
     cfg.workspace_default_monitor
         .extend(layer.workspace_default_monitor.clone());
     cfg.app_launch.extend(layer.app_launch.clone());
+    for (app_id, titles) in &layer.window_launch {
+        cfg.window_launch
+            .entry(app_id.clone())
+            .or_default()
+            .extend(titles.clone());
+    }
     if let Some(ref map) = layer.workspace_to_monitor_force_assignment {
         cfg.workspace_to_monitor_force_assignment = map.clone();
     }

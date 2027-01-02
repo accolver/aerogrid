@@ -48,6 +48,7 @@ fn test_window(handle: u64, pid: u32, title: &str) -> WindowCreationInfo {
         app_name: format!("App{pid}"),
         title: title.to_owned(),
         frame: Rect::new(0, 0, 800, 600),
+        is_rule_float: false,
         is_floating_default: false,
         is_native_fullscreen: false,
         is_minimized: false,
@@ -11729,6 +11730,7 @@ async fn stop_actor_without_restore_and_wait_in_flight_idle_prevent_double_resto
                 app_name: "Safari".to_owned(),
                 title: "Doc".to_owned(),
                 frame: Rect::new(0, 25, 1920, 1054),
+                is_rule_float: false,
                 is_floating_default: false,
                 is_native_fullscreen: false,
                 is_minimized: false,
@@ -12973,6 +12975,7 @@ fn pending_close_not_cleared_by_window_state_changed_and_expiry_reemits_plan() {
                 app_name: "Safari".to_owned(),
                 title: title.to_owned(),
                 frame: Rect::new(0, 25, 800, 600),
+                is_rule_float: false,
                 is_floating_default: false,
                 is_native_fullscreen: false,
                 is_minimized: false,
@@ -13228,6 +13231,7 @@ esc = 'mode main'
                 app_name: "Safari".to_owned(),
                 title: title.to_owned(),
                 frame: Rect::new(0, 0, 500, 800),
+                is_rule_float: false,
                 is_floating_default: false,
                 is_native_fullscreen: false,
                 is_minimized: false,
@@ -19014,4 +19018,248 @@ fn assert_rerun_window_callbacks(
         "Q",
         "--for-every-window run-callback must still execute non-simple Quick Add callback"
     );
+}
+
+fn window_launch_placement(h: &L4Harness, handle: u64) -> aero_core::WindowPlacement {
+    let world = h.brain.world();
+    let wk = world
+        .window_by_handle(PlatformWindowHandle(handle))
+        .unwrap_or_else(|| panic!("missing window {handle}"));
+    world.windows()[wk].placement()
+}
+
+#[test]
+fn window_launch_only_overrides_safe_steam_floats_with_an_exact_rule() {
+    let mut h = L4Harness::new(
+        r"
+config-version = 2
+[app-launch.steam]
+workspace = 'A'
+[window-launch.steam.'Friends List']
+layout = 'tiling'
+workspace = 'F'
+",
+        TargetProfile::LinuxKde,
+        false,
+    );
+    h.brain.enqueue_after_startup_command();
+    let current = h.brain.world().global_focus().workspace;
+    for handle in 1..=6 {
+        let mut info = test_window(handle, 100, "Friends List");
+        info.app_id = "steam".into();
+        info.is_floating_default = true;
+        info.is_rule_float = handle != 1;
+        if handle == 2 {
+            info.title = "Friends List ".into();
+        }
+        info.is_app_hidden = handle == 3;
+        info.is_native_fullscreen = handle == 4;
+        info.is_minimized = handle == 5;
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::WindowCreated { info, at });
+        h.brain.drain_all(at);
+        if handle < 6 {
+            assert_eq!(h.brain.world().global_focus().workspace, current);
+        }
+    }
+    for handle in [1, 2] {
+        assert_eq!(
+            window_launch_placement(&h, handle),
+            aero_core::WindowPlacement::Floating { workspace: current }
+        );
+    }
+    let restore_to = aero_core::RestorePlacement::Floating;
+    assert_eq!(
+        window_launch_placement(&h, 3),
+        aero_core::WindowPlacement::NativeHiddenApp {
+            workspace: current,
+            restore_to
+        }
+    );
+    assert_eq!(
+        window_launch_placement(&h, 4),
+        aero_core::WindowPlacement::NativeFullscreen {
+            workspace: current,
+            restore_to
+        }
+    );
+    assert_eq!(
+        window_launch_placement(&h, 5),
+        aero_core::WindowPlacement::NativeMinimized { restore_to }
+    );
+    assert_eq!(kde_workspace(&h), "F");
+    assert_eq!(window_workspace_name(&h.brain, 6), "F");
+    assert!(matches!(
+        window_launch_placement(&h, 6),
+        aero_core::WindowPlacement::Tiling { .. }
+    ));
+    h.brain.world().assert_invariants(true, true);
+}
+
+#[test]
+fn window_launch_replaces_both_app_fields_on_adoption_and_keeps_near_misses() {
+    let mut h = L4Harness::new(
+        r"
+config-version = 2
+[app-launch.'org.test.app100']
+floating = true
+workspace = 'A'
+[window-launch.'org.test.app100'.Main]
+layout = 'default'
+[window-launch.'org.test.app200'.Tools]
+layout = 'floating'
+workspace = 'T'
+[window-launch.'org.test.app100'.Extension]
+layout = 'default'
+workspace = 'E'
+",
+        TargetProfile::LinuxKde,
+        false,
+    );
+    let mut extension = test_window(4, 100, "Extension");
+    extension.is_floating_default = true;
+    extension.is_rule_float = true;
+    let current = kde_workspace(&h).to_owned();
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::KWinFullRefresh {
+        monitors: Vec::new(),
+        live_windows: vec![
+            test_window(1, 100, "Main"),
+            test_window(2, 100, "main"),
+            test_window(3, 200, "Tools"),
+            extension,
+            test_window(5, 100, "Tools"),
+        ],
+        minimize_ownership_known: true,
+        at,
+    });
+    h.brain.drain_all(at);
+    assert_eq!(kde_workspace(&h), current);
+    assert_eq!(window_workspace_name(&h.brain, 1), current);
+    assert!(matches!(
+        window_launch_placement(&h, 1),
+        aero_core::WindowPlacement::Tiling { .. }
+    ));
+    for (handle, workspace) in [(2, "A"), (3, "T"), (4, "E"), (5, "A")] {
+        assert_eq!(window_workspace_name(&h.brain, handle), workspace);
+        assert!(matches!(
+            window_launch_placement(&h, handle),
+            aero_core::WindowPlacement::Floating { .. }
+        ));
+    }
+    h.brain.world().assert_invariants(true, true);
+}
+
+#[test]
+fn window_launch_blank_title_keeps_app_placement_and_ordinary_callback_hydration() {
+    let mut h = L4Harness::new(
+        r"
+config-version = 2
+[app-launch.'org.test.app100']
+workspace = 'A'
+[window-launch.'org.test.app100'.Ready]
+layout = 'floating'
+workspace = 'R'
+[window-launch.'org.test.app100'.Dialog]
+layout = 'floating'
+workspace = 'D'
+[[on-window-detected]]
+if.app-id = 'org.test.app100'
+if.window-title-regex-substring = '^Dialog$'
+run = 'move-node-to-workspace C'
+",
+        TargetProfile::LinuxKde,
+        false,
+    );
+    for (handle, title, workspace) in [(1, "Ready", "A"), (2, "Dialog", "C")] {
+        h.spawn_window(handle, 100, "");
+        assert_eq!(window_workspace_name(&h.brain, handle), "A");
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::WindowTitleChanged {
+                handle: PlatformWindowHandle(handle),
+                title: title.into(),
+                at,
+            });
+        h.brain.drain_all(at);
+        assert_eq!(window_workspace_name(&h.brain, handle), workspace);
+        assert!(matches!(
+            window_launch_placement(&h, handle),
+            aero_core::WindowPlacement::Tiling { .. }
+        ));
+    }
+    h.brain.world().assert_invariants(true, true);
+}
+
+#[test]
+fn window_launch_suppresses_simple_callbacks_but_preserves_stop_barriers_and_custom_rules() {
+    let mut h = L4Harness::new(
+        r"
+config-version = 2
+[window-launch.'org.test.app100'.Main]
+layout = 'tiling'
+workspace = 'M'
+[window-launch.'org.test.app100'.Tools]
+layout = 'tiling'
+workspace = 'T'
+[window-launch.'org.test.app100'.'Steam - Chat']
+layout = 'tiling'
+workspace = 'H'
+[[on-window-detected]]
+if.app-id = 'org.test.app100'
+run = 'layout floating'
+check-further-callbacks = true
+[[on-window-detected]]
+if.app-id = 'org.test.app100'
+if.window-title-regex-substring = '^Main$'
+run = 'move-node-to-workspace S'
+[[on-window-detected]]
+if.app-id = 'org.test.app100'
+if.window-title-regex-substring = '^Steam - Chat$'
+run = 'move-node-to-workspace S'
+[[on-window-detected]]
+if.app-id = 'org.test.app100'
+if.window-title-regex-substring = 'Tool.*'
+run = 'move-node-to-workspace C'
+[[on-window-detected]]
+if = 'true'
+run = 'move-node-to-workspace Z'
+",
+        TargetProfile::LinuxKde,
+        false,
+    );
+    let main = h.spawn_window(1, 100, "Main");
+    h.spawn_window(2, 100, "Tools");
+    let chat = h.spawn_window(3, 100, "Steam - Chat");
+    let check = |h: &L4Harness| {
+        assert_eq!(window_workspace_name(&h.brain, 1), "M");
+        assert_eq!(window_workspace_name(&h.brain, 2), "C");
+        assert_eq!(window_workspace_name(&h.brain, 3), "H");
+        assert!(matches!(
+            window_launch_placement(h, 1),
+            aero_core::WindowPlacement::Tiling { .. }
+        ));
+        h.brain.world().assert_invariants(true, true);
+    };
+    check(&h);
+    for window in [main, chat] {
+        assert_eq!(
+            h.run_ipc_sync(&[
+                "run-callback",
+                "on-window-detected",
+                "--window-id",
+                &window.0.to_string()
+            ])
+            .exit_code,
+            0
+        );
+        check(&h);
+    }
+    assert_eq!(
+        h.run_ipc_sync(&["run-callback", "--for-every-window", "on-window-detected"])
+            .exit_code,
+        0
+    );
+    check(&h);
 }

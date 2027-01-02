@@ -1,3 +1,5 @@
+pub mod window;
+
 use std::collections::HashSet;
 
 use aero_cli_args::{ParsedCmd, Shell, parse_shell_commands};

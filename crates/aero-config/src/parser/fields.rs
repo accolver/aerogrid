@@ -17,8 +17,9 @@ use crate::schema::{
     AppLaunchRule, DefaultAccordionOrientationConfig, DefaultRootLayoutConfig,
     DefaultRootOrientationConfig, DynamicConfigValue, FocusFollowsMouseConfig, GapsConfig,
     IpcConfig, LegacyWindowMatcher, NewWindowPlacementConfig, PerMonitorValue, TargetOs,
-    TargetProfile, WindowDetectedCallback, WindowDetectedMatcher, WindowsConfig,
-    WindowsHideStrategy, WindowsHotkeyBackend, compile_case_insensitive_regex,
+    TargetProfile, WindowDetectedCallback, WindowDetectedMatcher, WindowLaunchLayout,
+    WindowLaunchRule, WindowsConfig, WindowsHideStrategy, WindowsHotkeyBackend,
+    compile_case_insensitive_regex, is_valid_launch_key,
 };
 
 /// Context shared across field parsing calls for one scope (`base` or an `[os.*]` overlay).
@@ -825,7 +826,7 @@ pub(super) fn parse_app_launch(
     };
     for (id, span, entry) in table.entries() {
         let path = join_path(backtrace, id);
-        if id.trim().is_empty() || id.chars().any(char::is_control) {
+        if !is_valid_launch_key(id) {
             ctx.sink.error(
                 &path,
                 ctx.lines.span_for_range(span),
@@ -842,20 +843,7 @@ pub(super) fn parse_app_launch(
             let field = join_path(&path, key);
             match key {
                 "floating" => rule.floating = parse_bool(value, &field, ctx).unwrap_or_default(),
-                "workspace" => {
-                    let Some(raw) = parse_string(value, &field, ctx) else {
-                        continue;
-                    };
-                    match LogicalWorkspaceName::parse(raw) {
-                        Ok(name) => rule.workspace = Some(name),
-                        Err(err) => ctx.sink.error(
-                            &field,
-                            ctx.lines.span_for_range(value.span()),
-                            ctx.profile,
-                            err.to_string(),
-                        ),
-                    }
-                }
+                "workspace" => rule.workspace = parse_launch_workspace(value, &field, ctx),
                 other => ctx.sink.error(
                     &field,
                     ctx.lines.span_for_range(key_span),
@@ -867,6 +855,118 @@ pub(super) fn parse_app_launch(
         rules.insert(id.to_owned(), rule);
     }
     rules
+}
+
+fn parse_launch_workspace(
+    node: TomlNode<'_>,
+    path: &str,
+    ctx: &mut FieldParseCtx<'_>,
+) -> Option<LogicalWorkspaceName> {
+    let raw = parse_string(node, path, ctx)?;
+    match LogicalWorkspaceName::parse(raw) {
+        Ok(name) => Some(name),
+        Err(err) => {
+            ctx.sink.error(
+                path,
+                ctx.lines.span_for_range(node.span()),
+                ctx.profile,
+                err.to_string(),
+            );
+            None
+        }
+    }
+}
+
+pub(super) fn parse_window_launch(
+    node: TomlNode<'_>,
+    backtrace: &str,
+    ctx: &mut FieldParseCtx<'_>,
+) -> BTreeMap<String, BTreeMap<String, WindowLaunchRule>> {
+    let mut rules = BTreeMap::new();
+    let Some(apps) = require_table(node, backtrace, ctx) else {
+        return rules;
+    };
+    for (id, span, app) in apps.entries() {
+        let path = join_path(backtrace, id);
+        if !is_valid_launch_key(id) {
+            ctx.sink.error(
+                &path,
+                ctx.lines.span_for_range(span),
+                ctx.profile,
+                "invalid app ID",
+            );
+            continue;
+        }
+        let Some(titles) = require_table(app, &path, ctx) else {
+            continue;
+        };
+        let mut entries = BTreeMap::new();
+        for (title, title_span, entry) in titles.entries() {
+            let pair_path = join_path(&path, title);
+            if !is_valid_launch_key(title) {
+                ctx.sink.error(
+                    &pair_path,
+                    ctx.lines.span_for_range(title_span),
+                    ctx.profile,
+                    "invalid window title",
+                );
+                continue;
+            }
+            if let Some(rule) = parse_window_launch_rule(entry, &pair_path, ctx) {
+                entries.insert(title.to_owned(), rule);
+            }
+        }
+        if !entries.is_empty() {
+            rules.insert(id.to_owned(), entries);
+        }
+    }
+    rules
+}
+
+fn parse_window_launch_rule(
+    node: TomlNode<'_>,
+    path: &str,
+    ctx: &mut FieldParseCtx<'_>,
+) -> Option<WindowLaunchRule> {
+    let fields = require_table(node, path, ctx)?;
+    let errors_before = ctx.sink.errors.len();
+    let mut rule = WindowLaunchRule::default();
+    if fields.get("layout").is_none() {
+        ctx.sink.error(
+            join_path(path, "layout"),
+            ctx.lines.span_for_range(node.span()),
+            ctx.profile,
+            "missing required layout",
+        );
+    }
+    for (key, key_span, value) in fields.entries() {
+        let field = join_path(path, key);
+        match key {
+            "layout" => match parse_string(value, &field, ctx) {
+                Some("default") => rule.layout = WindowLaunchLayout::Default,
+                Some("tiling") => rule.layout = WindowLaunchLayout::Tiling,
+                Some("floating") => rule.layout = WindowLaunchLayout::Floating,
+                Some(_) => ctx.sink.error(
+                    &field,
+                    ctx.lines.span_for_range(value.span()),
+                    ctx.profile,
+                    "expected 'default', 'tiling' or 'floating'",
+                ),
+                None => (),
+            },
+            "workspace" => {
+                rule.workspace =
+                    parse_launch_workspace(value, &field, ctx).map(|name| name.as_str().to_owned());
+            }
+            other => ctx.sink.error(
+                &field,
+                ctx.lines.span_for_range(key_span),
+                ctx.profile,
+                unknown_key_msg(other, false, &["layout", "workspace"]),
+            ),
+        }
+    }
+    (ctx.sink.errors.len() == errors_before).then_some(rule)
 }
 
 pub(super) fn parse_workspace_to_monitor_assignment(

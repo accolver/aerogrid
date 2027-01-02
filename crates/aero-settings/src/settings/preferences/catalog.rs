@@ -71,6 +71,7 @@ catalog! {
         "Window detection" => {
             "on-window-detected" => ("Application rules", "Match windows and run commands.", Link("App rules")),
             "app-launch" => ("Application launch rules", "Choose a workspace or open floating for an app ID.", Link("App rules")),
+            "window-launch" => ("Window launch rules", "Choose a layout and workspace for an exact window title within an app.", Link("App rules")),
         }
     }
     "Shortcuts" => {

@@ -31,7 +31,7 @@ use aero_classify::WindowDecision;
 use aero_cli_args::{
     CmdArgs, ExitCode, LogicalWorkspaceName, ParsedCmd, ServerEventType, Shell, parse_cmd_args,
 };
-use aero_config::{SynthesizedConfig, TargetProfile};
+use aero_config::{SynthesizedConfig, TargetProfile, WindowLaunchLayout};
 use aero_core::{
     DragResizeSnapshot, DragSide, Manageability, MruPolicy, NewWindowSpec, Orientation,
     RestorePlacement, TilingChild, TitleHydrationState, UnmanageableReason, WindowId, WindowKey,
@@ -704,6 +704,13 @@ impl RuntimeGaps {
             self.outer_bottom.record(mode);
         }
     }
+}
+
+struct InitialWindowTarget {
+    workspace: WorkspaceKey,
+    floating: bool,
+    routed: bool,
+    eligible: bool,
 }
 
 /// Core 2-Lane Brain Actor (`TDD.md §6.2–§6.4`).
@@ -3237,30 +3244,50 @@ impl DaemonBrain {
         reused
     }
 
-    fn initial_window_target(
-        &mut self,
-        info: &WindowCreationInfo,
-        eligible: bool,
-    ) -> (WorkspaceKey, bool, bool) {
-        if eligible
-            && self.enabled
-            && !self.read_only_daemon
-            && !self.world.is_lock_frozen()
-            && let Some(rule) = self.config.app_launch.get(&info.app_id)
-        {
-            let target_ws = if let Some(name) = &rule.workspace {
-                let monitor = self.world.resolve_assigned_monitor_for_name(name);
-                self.world.ensure_workspace_on_monitor(name, monitor)
-            } else {
-                self.world.workspace_for_new_window(info.frame)
-            };
-            return (target_ws, rule.floating, rule.workspace.is_some());
+    fn initial_window_target(&mut self, info: &WindowCreationInfo) -> InitialWindowTarget {
+        let exact = self
+            .config
+            .window_launch
+            .get(&info.app_id)
+            .and_then(|titles| titles.get(&info.title));
+        // Only a specific title rule may opt a classifier-approved float into placement.
+        let eligible = (!info.is_floating_default || (info.is_rule_float && exact.is_some()))
+            && !info.is_native_fullscreen
+            && !info.is_minimized
+            && !info.is_app_hidden
+            && !self.hidden_handles.contains(&info.handle);
+        let mut floating = info.is_floating_default;
+        let window_workspace;
+        let mut destination = None;
+        if eligible && self.enabled && !self.read_only_daemon && !self.world.is_lock_frozen() {
+            if let Some(rule) = exact {
+                floating = match rule.layout {
+                    WindowLaunchLayout::Default => info.is_floating_default,
+                    WindowLaunchLayout::Tiling => false,
+                    WindowLaunchLayout::Floating => true,
+                };
+                window_workspace = rule
+                    .workspace
+                    .as_deref()
+                    .and_then(|name| LogicalWorkspaceName::parse(name).ok());
+                destination = window_workspace.as_ref();
+            } else if let Some(rule) = self.config.app_launch.get(&info.app_id) {
+                floating = rule.floating;
+                destination = rule.workspace.as_ref();
+            }
         }
-        (
-            self.world.workspace_for_new_window(info.frame),
-            info.is_floating_default,
-            false,
-        )
+        let workspace = if let Some(name) = destination {
+            let monitor = self.world.resolve_assigned_monitor_for_name(name);
+            self.world.ensure_workspace_on_monitor(name, monitor)
+        } else {
+            self.world.workspace_for_new_window(info.frame)
+        };
+        InitialWindowTarget {
+            workspace,
+            floating,
+            routed: destination.is_some(),
+            eligible,
+        }
     }
 
     /// Selects the tiling parent for a newly created window on `target_ws`.
@@ -3410,14 +3437,14 @@ impl DaemonBrain {
         interactive: bool,
         emit_immediately: bool,
     ) {
-        let eligible = !info.is_floating_default
-            && !info.is_native_fullscreen
-            && !info.is_minimized
-            && !info.is_app_hidden
-            && !self.hidden_handles.contains(&info.handle);
+        let InitialWindowTarget {
+            workspace: target_ws,
+            floating,
+            routed,
+            eligible,
+        } = self.initial_window_target(&info);
         let is_adoption = !interactive || !self.launch_placement_ready || self.during_startup;
         let interactive_launch = !is_adoption && eligible;
-        let (target_ws, floating, routed) = self.initial_window_target(&info, eligible);
         let Some(placement) = self.initial_window_placement(&info, target_ws, floating) else {
             return;
         };
@@ -5512,15 +5539,25 @@ impl DaemonBrain {
         }
     }
 
-    pub(super) fn window_detected_overridden_by_app_launch(
+    fn window_detected_overridden_by_launch(
         &self,
         cb: &aero_config::WindowDetectedCallback,
-        app_id: &str,
+        wk: WindowKey,
+        title_hydration_only: bool,
     ) -> bool {
-        self.config.app_launch.contains_key(app_id)
-            && cb
-                .simple_app_launch_rule()
-                .is_some_and(|(id, _)| id == app_id)
+        let win = &self.world.windows()[wk];
+        // Late titles hydrate ordinary callbacks, not initial placement preferences.
+        let exact = !title_hydration_only
+            && self
+                .config
+                .window_launch
+                .get(&win.app_id)
+                .is_some_and(|titles| titles.contains_key(&win.title));
+        (exact && cb.simple_window_launch_matches(&win.app_id, &win.title))
+            || ((exact || self.config.app_launch.contains_key(&win.app_id))
+                && cb
+                    .simple_app_launch_rule()
+                    .is_some_and(|(id, _)| id == win.app_id))
     }
 
     fn enqueue_matching_window_detected_callbacks(
@@ -5535,7 +5572,6 @@ impl DaemonBrain {
             return;
         };
         let wid = win.id;
-        let win_app_id = win.app_id.clone();
         let ctx = FormatContext {
             world: &self.world,
             profile: self.profile,
@@ -5557,7 +5593,7 @@ impl DaemonBrain {
             }
             if callback_matches_window(&ctx, cb, wk) {
                 newly_fired.push(idx);
-                if !self.window_detected_overridden_by_app_launch(cb, &win_app_id) {
+                if !self.window_detected_overridden_by_launch(cb, wk, title_hydration_only) {
                     to_run.push(cb.run.clone());
                 }
                 if !cb.check_further_callbacks {
@@ -9147,6 +9183,7 @@ ctrl-alt-shift-0 = 'gaps inner +0'
                 app_name: "Browser".to_owned(),
                 title: "Browser".to_owned(),
                 frame: Rect::new(100, 100, 900, 700),
+                is_rule_float: false,
                 is_floating_default: false,
                 is_native_fullscreen: false,
                 is_minimized: false,
@@ -9305,6 +9342,7 @@ ctrl-alt-shift-0 = 'gaps inner +0'
             app_name: "AeroGrid Settings".to_owned(),
             title: "AeroGrid Settings".to_owned(),
             frame: Rect::new(50, 50, 955, 706),
+            is_rule_float: false,
             is_floating_default: false,
             is_native_fullscreen: false,
             is_minimized: false,

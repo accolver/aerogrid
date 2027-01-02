@@ -414,10 +414,21 @@ pub struct WindowDetectedCallback {
 /// `move-node-to-workspace <ws>` commands (no compound `&&`/`||`/`|`, no flags).
 #[must_use]
 pub fn simple_app_launch_shell(shell: &Shell<CmdArgs>) -> Option<AppLaunchRule> {
-    fn collect(shell: &Shell<CmdArgs>, rule: &mut AppLaunchRule, count: &mut usize) -> bool {
+    simple_launch_shell(shell, false)
+}
+
+fn simple_launch_shell(shell: &Shell<CmdArgs>, allow_tiling: bool) -> Option<AppLaunchRule> {
+    fn collect(
+        shell: &Shell<CmdArgs>,
+        rule: &mut AppLaunchRule,
+        count: &mut usize,
+        allow_tiling: bool,
+    ) -> bool {
         match shell {
             Shell::Empty => true,
-            Shell::Seq(items) => items.iter().all(|item| collect(item, rule, count)),
+            Shell::Seq(items) => items
+                .iter()
+                .all(|item| collect(item, rule, count, allow_tiling)),
             Shell::Cmd(CmdArgs::Layout {
                 toggle_between,
                 window_id: None,
@@ -425,8 +436,10 @@ pub fn simple_app_launch_shell(shell: &Shell<CmdArgs>) -> Option<AppLaunchRule> 
                 root: false,
                 fail_if_noop: false,
                 for_next_detected_window: false,
-            }) if toggle_between.as_slice() == [LayoutDescription::Floating] => {
-                rule.floating = true;
+            }) if toggle_between.as_slice() == [LayoutDescription::Floating]
+                || (allow_tiling && toggle_between.as_slice() == [LayoutDescription::Tiling]) =>
+            {
+                rule.floating = toggle_between[0] == LayoutDescription::Floating;
                 *count += 1;
                 true
             }
@@ -448,7 +461,37 @@ pub fn simple_app_launch_shell(shell: &Shell<CmdArgs>) -> Option<AppLaunchRule> 
 
     let mut rule = AppLaunchRule::default();
     let mut count = 0;
-    (collect(shell, &mut rule, &mut count) && count > 0).then_some(rule)
+    (collect(shell, &mut rule, &mut count, allow_tiling) && count > 0).then_some(rule)
+}
+
+pub(crate) fn is_valid_launch_key(key: &str) -> bool {
+    !key.trim().is_empty() && !key.chars().any(char::is_control)
+}
+
+// Outside character classes, punctuation such as `-` is literal with or without
+// the backslash emitted by regex::escape. Never treat regex operators as text.
+fn anchored_literal_matches(pattern: &str, title: &str) -> bool {
+    let Some(body) = pattern.strip_prefix('^').and_then(|s| s.strip_suffix('$')) else {
+        return false;
+    };
+    let mut pattern = body.chars();
+    let mut title = title.chars();
+    while let Some(ch) = pattern.next() {
+        let literal = match ch {
+            '\\' => match pattern.next() {
+                Some(escaped) if r"\.+*?()|[]{}^$#&-~ ".contains(escaped) => escaped,
+                _ => return false,
+            },
+            '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' => {
+                return false;
+            }
+            _ => ch,
+        };
+        if title.next() != Some(literal) {
+            return false;
+        }
+    }
+    title.next().is_none()
 }
 
 impl WindowDetectedCallback {
@@ -463,8 +506,7 @@ impl WindowDetectedCallback {
             return None;
         };
         let app_id = m.app_id.as_deref()?;
-        if app_id.trim().is_empty()
-            || app_id.chars().any(char::is_control)
+        if !is_valid_launch_key(app_id)
             || m.workspace.is_some()
             || m.app_name_regex_substring.is_some()
             || m.window_title_regex_substring.is_some()
@@ -474,6 +516,26 @@ impl WindowDetectedCallback {
         }
         let rule = simple_app_launch_shell(&self.run)?;
         Some((app_id, rule))
+    }
+
+    /// Only exact app ID and anchored literal title callbacks are replaceable by a
+    /// `[window-launch]` rule. A broader regex remains a custom callback.
+    #[must_use]
+    pub fn simple_window_launch_matches(&self, app_id: &str, title: &str) -> bool {
+        let WindowDetectedMatcher::Legacy(m) = &self.matcher else {
+            return false;
+        };
+        self.os_filter.is_empty()
+            && m.app_id.as_deref() == Some(app_id)
+            && is_valid_launch_key(app_id)
+            && is_valid_launch_key(title)
+            && m.workspace.is_none()
+            && m.app_name_regex_substring.is_none()
+            && m.during_aerospace_startup.is_none()
+            && m.window_title_regex_substring
+                .as_deref()
+                .is_some_and(|pattern| anchored_literal_matches(pattern, title))
+            && simple_launch_shell(&self.run, true).is_some()
     }
 }
 
@@ -550,6 +612,21 @@ pub struct AppLaunchRule {
     pub workspace: Option<LogicalWorkspaceName>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowLaunchLayout {
+    #[default]
+    Default,
+    Tiling,
+    Floating,
+}
+
+/// Initial placement for an exact app ID and initial window title pair.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowLaunchRule {
+    pub layout: WindowLaunchLayout,
+    pub workspace: Option<String>,
+}
+
 /// Complete synthesized configuration for a specific [`TargetProfile`] (`TDD.md §4.2–§4.3`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -578,6 +655,8 @@ pub struct SynthesizedConfig {
     pub workspace_default_monitor: BTreeMap<LogicalWorkspaceName, String>,
     #[serde(default)]
     pub app_launch: BTreeMap<String, AppLaunchRule>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub window_launch: BTreeMap<String, BTreeMap<String, WindowLaunchRule>>,
     pub workspace_to_monitor_force_assignment:
         BTreeMap<LogicalWorkspaceName, Vec<MonitorDescription>>,
     pub gaps: GapsConfig,
@@ -657,6 +736,7 @@ impl Default for SynthesizedConfig {
             workspace_labels: BTreeMap::new(),
             workspace_default_monitor: BTreeMap::new(),
             app_launch: BTreeMap::new(),
+            window_launch: BTreeMap::new(),
             gaps: GapsConfig::default(),
             focus_follows_mouse: FocusFollowsMouseConfig::default(),
             exec: ExecConfig::default(),

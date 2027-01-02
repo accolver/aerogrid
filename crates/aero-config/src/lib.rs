@@ -18,10 +18,10 @@ pub use schema::{
     DiagnosticSeverity, DynamicConfigValue, ExecConfig, FocusFollowsMouseConfig, GapsConfig,
     IpcConfig, KdeConfig, LegacyWindowMatcher, LinuxConfig, NewWindowPlacementConfig,
     ParseConfigResult, ParseOptions, PerMonitorValue, SourceSpan, SynthesizedConfig, TargetOs,
-    TargetProfile, WindowDetectedCallback, WindowDetectedMatcher, WindowsConfig,
-    WindowsHideStrategy, WindowsHotkeyBackend, compile_case_insensitive_regex,
-    is_legacy_aerospace_config_path, resolve_monitor_description, should_merge_defaults_for_paths,
-    simple_app_launch_shell,
+    TargetProfile, WindowDetectedCallback, WindowDetectedMatcher, WindowLaunchLayout,
+    WindowLaunchRule, WindowsConfig, WindowsHideStrategy, WindowsHotkeyBackend,
+    compile_case_insensitive_regex, is_legacy_aerospace_config_path, resolve_monitor_description,
+    should_merge_defaults_for_paths, simple_app_launch_shell,
 };
 
 /// Embedded `AeroGrid` `default-config.toml` (`config-version = 2`).
@@ -119,6 +119,117 @@ floating = true
           ]
         ]
         "###);
+    }
+
+    #[test]
+    fn window_launch_overlays_replace_whole_pairs_and_preserve_literal_keys() {
+        let result = parse_config_str(
+            r"
+config-version = 2
+[window-launch.' com.Steam '.'Friends List']
+layout = 'floating'
+workspace = 'M'
+[window-launch.' com.Steam '.' Friends List ']
+layout = 'tiling'
+[window-launch.' com.Steam '.'friends list']
+layout = 'default'
+[window-launch.' com.steam '.'Friends List']
+layout = 'tiling'
+[os.linux.window-launch.' com.Steam '.'Friends List']
+layout = 'tiling'
+[os.linux.wayland.window-launch.' com.Steam '.'Friends List']
+layout = 'floating'
+workspace = 'W'
+[os.linux.kde.window-launch.' com.Steam '.'Friends List']
+layout = 'default'
+",
+            &mac_opts(),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        let summary = TargetProfile::ALL.map(|profile| {
+            let rules = &result.profiles[&profile].window_launch;
+            assert_eq!(rules.len(), 2);
+            let titles = &rules[" com.Steam "];
+            assert_eq!(titles.len(), 3);
+            assert_eq!(titles[" Friends List "].layout, WindowLaunchLayout::Tiling);
+            assert_eq!(titles["friends list"], WindowLaunchRule::default());
+            assert_eq!(
+                rules[" com.steam "]["Friends List"].layout,
+                WindowLaunchLayout::Tiling
+            );
+            let rule = &titles["Friends List"];
+            (profile.as_str(), rule.layout, &rule.workspace)
+        });
+        insta::assert_json_snapshot!(summary, @r###"
+        [
+          [
+            "macos",
+            "Floating",
+            "M"
+          ],
+          [
+            "linux/x11",
+            "Tiling",
+            null
+          ],
+          [
+            "linux/gnome",
+            "Floating",
+            "W"
+          ],
+          [
+            "linux/kde",
+            "Default",
+            null
+          ],
+          [
+            "windows",
+            "Floating",
+            "M"
+          ]
+        ]
+        "###);
+    }
+
+    #[test]
+    fn window_launch_rejects_malformed_pairs_without_overriding_valid_rules() {
+        for invalid in [
+            "window-launch = []",
+            "window-launch.' '.Title.layout = 'tiling'",
+            r#"window-launch."app\t".Title.layout = 'tiling'"#,
+            "window-launch.App = false",
+            "window-launch.App.''.layout = 'tiling'",
+            r#"window-launch.App."Title\n".layout = 'tiling'"#,
+            "window-launch.App.Title = 1",
+            "window-launch.App.Title.workspace = 'M'",
+            "window-launch.App.Title.layout = true",
+            "window-launch.App.Title.layout = 'tiles'",
+            "window-launch.App.Title = { layout = 'tiling', workspace = '_reserved' }",
+            "window-launch.App.Title = { layout = 'tiling', workspace = 2 }",
+            "window-launch.App.Title = { layout = 'tiling', run = 'close' }",
+        ] {
+            let parsed = parse_config_str(
+                &format!(
+                    "config-version = 2\nwindow-launch.App.Title.layout = 'floating'\nos.windows.{invalid}"
+                ),
+                &mac_opts(),
+            );
+            assert_eq!(parsed.errors.len(), 1, "{invalid}: {:?}", parsed.errors);
+            assert!(
+                parsed.errors[0]
+                    .backtrace
+                    .starts_with("os.windows.window-launch")
+            );
+            for cfg in parsed.profiles.values() {
+                assert_eq!(cfg.window_launch.len(), 1, "{invalid}");
+                assert_eq!(cfg.window_launch["App"].len(), 1, "{invalid}");
+                assert_eq!(
+                    cfg.window_launch["App"]["Title"].layout,
+                    WindowLaunchLayout::Floating,
+                    "{invalid}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1354,6 +1465,114 @@ esc = 'mode main'
     }
 
     #[test]
+    fn simple_window_launch_matches_only_exact_anchored_literal_placement() {
+        for (pattern, extra, run, matches) in [
+            ("^Friends List$", "", "'layout tiling'", true),
+            ("^Friends List$", "", "'layout floating'", true),
+            ("^Friends List$", "", "'move-node-to-workspace M'", true),
+            (
+                "^Friends List$",
+                "check-further-callbacks = true",
+                "['layout floating', 'move-node-to-workspace M']",
+                true,
+            ),
+            ("Friends List", "", "'layout floating'", false),
+            ("^Friends List", "", "'layout floating'", false),
+            ("^Friends.*$", "", "'layout floating'", false),
+            ("^Friends List$", "os = 'macos'", "'layout floating'", false),
+            (
+                "^Friends List$",
+                "if.workspace = 'M'",
+                "'layout floating'",
+                false,
+            ),
+            (
+                "^Friends List$",
+                "if.app-name-regex-substring = 'Steam'",
+                "'layout floating'",
+                false,
+            ),
+            (
+                "^Friends List$",
+                "if.during-aerospace-startup = false",
+                "'layout floating'",
+                false,
+            ),
+            (
+                "^Friends List$",
+                "",
+                "'layout tiling --fail-if-noop'",
+                false,
+            ),
+            ("^Friends List$", "", "'layout floating && close'", false),
+        ] {
+            let parsed = parse_config_str(
+                &format!(
+                    "config-version = 2\n[[on-window-detected]]\nif.app-id = 'Steam'\nif.window-title-regex-substring = '{pattern}'\n{extra}\nrun = {run}"
+                ),
+                &mac_opts(),
+            );
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            let callback = &parsed.active_config().on_window_detected[0];
+            assert_eq!(
+                callback.simple_window_launch_matches("Steam", "Friends List"),
+                matches,
+                "{pattern} {extra} {run}"
+            );
+            assert!(!callback.simple_window_launch_matches("steam", "Friends List"));
+            assert!(!callback.simple_window_launch_matches("Steam", "friends list"));
+            assert!(!callback.simple_window_launch_matches("Steam", "Friends.*"));
+        }
+        let parsed = parse_config_str(
+            r"config-version = 2
+[[on-window-detected]]
+if.app-id = 'Steam'
+if.window-title-regex-substring = '^Friends \(1\)\.$'
+run = 'layout floating'
+[[on-window-detected]]
+if.app-id = 'Steam'
+if.window-title-regex-substring = '^$'
+run = 'layout floating'
+",
+            &mac_opts(),
+        );
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let callbacks = &parsed.active_config().on_window_detected;
+        assert!(callbacks[0].simple_window_launch_matches("Steam", "Friends (1)."));
+        assert!(!callbacks[1].simple_window_launch_matches("Steam", ""));
+    }
+
+    #[test]
+    fn simple_window_launch_matches_literal_punctuation_not_regex_syntax() {
+        for (pattern, title, expected) in [
+            ("^Steam - Chat$", "Steam - Chat", true),
+            (r"^Steam \- Chat$", "Steam - Chat", true),
+            (r"^#1 & ~2 - Chat\.exe$", "#1 & ~2 - Chat.exe", true),
+            (r"^Chat\\-1$", r"Chat\-1", true),
+            ("^Steam.Chat$", "Steam.Chat", false),
+            ("^Steam|Chat$", "Steam|Chat", false),
+            ("^Steam [Chat]$", "Steam [Chat]", false),
+            (r"^Steam \d$", "Steam d", false),
+            (r"^Steam\<$", "Steam<", false),
+            (r"^Steam\$", "Steam", false),
+        ] {
+            let parsed = parse_config_str(
+                &format!(
+                    "config-version = 2\n[[on-window-detected]]\nif.app-id = 'Steam'\nif.window-title-regex-substring = '{pattern}'\nrun = 'layout floating'"
+                ),
+                &mac_opts(),
+            );
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            assert_eq!(
+                parsed.active_config().on_window_detected[0]
+                    .simple_window_launch_matches("Steam", title),
+                expected,
+                "{pattern} for {title}"
+            );
+        }
+    }
+
+    #[test]
     fn simple_app_launch_rule_checks_matchers_os_filter_and_app_id() {
         let ws = |name: &str| {
             LogicalWorkspaceName::parse(name).unwrap_or_else(|e| panic!("workspace {name}: {e}"))
@@ -1387,6 +1606,7 @@ run = 'move-node-to-workspace 5'
         assert_eq!(cbs.len(), 4);
 
         // 0: simple if.app-id-only rule accepted.
+        assert!(!cbs[0].simple_window_launch_matches("com.todoist.mac.Todoist", "Quick Add"));
         assert_eq!(
             cbs[0].simple_app_launch_rule(),
             Some((

@@ -45,7 +45,9 @@
 
 ### 1.3 Upstream AeroSpace Practices Preserved vs. Intentional Divergence Allowlist
 
-Desktop Settings adds optional `workspace-labels`, `workspace-default-monitor` and exact-ID `app-launch` tables
+Exact initial-title `[window-launch]` preferences are an AeroGrid extension: an app ID alone cannot distinguish Steam's main client from Friends List. They change neither upstream callback syntax nor configs without the key. Their initial placement and simple callback precedence are specified in §4.
+
+Desktop Settings adds optional `workspace-labels`, `workspace-default-monitor`, `window-launch` and exact-ID `app-launch` tables
 as AeroGrid-only keys (§4). Legacy files require a separate AeroGrid copy before
 using these extensions. None of them synthesize shell commands or callbacks.
 Unlike upstream force assignments, preferred screens allow temporary manual moves.
@@ -471,6 +473,10 @@ restore keyboard focus by semantic identity on updates and collapse, support nes
 VoiceOver names and keyboard-accessible overflow and empty workspaces. Keep mode escape,
 health warnings, recovery, verified TCC reset and graceful quit available.
 
+`[window-launch."<app-id>"."<exact title>"]` is a shared opt-in table. Match both nonblank, control-free keys literally and case-sensitively, preserving spaces. Require `layout = "default" | "tiling" | "floating"`; optional `workspace` uses app-launch validation. Merge OS layers by pair, replacing the entire pair. Settings writes a shared entry, removing only same-pair overlays. Explicit default/current is not deletion. Group unique running titles from list-windows JSON with saved titles; do not store observed titles unless selected, and never build shell commands from them.
+
+Resolve once at initial adoption or creation with the then-available title. Untitled windows fall back to ordinary app placement, never replay placement on late title changes. Exact pairs replace both app fields: default means classifier layout, absent workspace means ordinary current placement. Same exclusions as app rules except classifier-confirmed otherwise tileable KDE Steam Friends and extension windows can be explicitly targeted via `WindowCreationInfo.is_rule_float` (false by default); never relax exclusions for other floating, fixed, transient or modal windows. Exact entries suppress matching simple app placement callbacks and equivalent simple anchored literal app-and-title placement callbacks only, retaining callback order and stop barriers for detection and manual replay. Do not rewrite custom callbacks.
+
 `[app-launch."<app-id>"]` is a shared opt-in exact-match table with optional
 `floating = true` and `workspace = "M"` for eligible unseen top-level windows (both during
 initial startup adoption/discovery and on live interactive window creation). No embedded
@@ -480,14 +486,13 @@ command construction. This is initial placement, **not** reordering or speculati
 direct `move-node-to-workspace <ws>` with no `os` filter or additional matchers) during both
 window detection and `run-callback on-window-detected`, while preserving
 `check-further-callbacks` stop-barrier semantics so later callbacks are not unblocked.
-Complex/custom callbacks (such as title-matching or compound-command rules) remain active,
+Complex/custom callbacks (including broader title patterns or compound commands) remain active,
 still run once in order against the resulting snapshot, and may override initial placement.
-Surface that precedence to the user. Existing configurations without `[app-launch]` and
-non-simple callback semantics are unchanged. Do not apply quick preferences on reload,
+Surface that precedence to the user. Without `[app-launch]` or `[window-launch]`, callback semantics are unchanged. Do not apply quick preferences on reload,
 `Recover Windows`, `enable on`, reconnect snapshots for already-tracked handles, or
 lock-screen/`closed_windows_cache` restoration, and never reinterpret native fullscreen,
 minimized, macOS `Cmd+H` hidden (`WindowCreationInfo.is_app_hidden`), ignored, transient, or
-default-floating windows as eligible targets. (On Windows, tray-restored `EVENT_OBJECT_SHOW`
+default-floating windows as eligible targets except the classifier-confirmed soft preferences for exact pairs above. (On Windows, tray-restored `EVENT_OBJECT_SHOW`
 windows without a prior `EVENT_OBJECT_CREATE` emit `WindowDiscovered`, matching
 `on-window-detected` parity.) Initial discovery must remain distinguishable from an interactive
 launch for focus-following: resolve placement before the first layout emission, through normal
@@ -713,6 +718,8 @@ pub trait PlatformBackend: Send + Sync {
 ```
 
 ### 6.2 2-Lane Brain Actor, Serialized `ShellTransaction` & Non-Blocking `PlanCoordinator`
+
+Title-specific placement uses only the creation snapshot (§4); ordinary callback hydration is independent. No waiting for titles, pending placement records, retroactive moves, or placement on reload.
 
 Accept `X11Minimized` only for the matching previous lifetime. Retire that
 recovery epoch, clear its pending visibility/retry and geometry state, install

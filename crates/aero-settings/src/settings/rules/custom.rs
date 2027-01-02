@@ -121,7 +121,9 @@ impl View<'_> {
                     continue;
                 };
                 let title = condition(table.get("if"), |id| self.app_name(id).to_owned());
-                let result = if config::overridden(self.doc, scope, *table) {
+                let result = if config::window::overrides(self.doc, self.snapshot.profile, scope, *table) {
+                    "Window rule takes priority on an exact title match".to_owned()
+                } else if config::overridden(self.doc, scope, *table) {
                     "Overridden by launch rule".to_owned()
                 } else {
                     action(*table)
