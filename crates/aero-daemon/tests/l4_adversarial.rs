@@ -18062,6 +18062,57 @@ fn launch_preferences_follow_once_per_process_even_after_last_window_closes() {
 }
 
 #[test]
+fn windows_app_launch_focuses_workspace_when_existing_background_pid_reopens_window() {
+    let mut h = L4Harness::new(
+        r"
+config-version = 2
+[app-launch.'C:\Apps\Antigravity.exe']
+workspace = 'C'
+",
+        TargetProfile::Windows,
+        false,
+    );
+    h.brain.enqueue_after_startup_command();
+
+    // Adopt existing Antigravity window (PID 20964) on startup, then close it.
+    let mut initial = test_window(1, 20964, "Antigravity");
+    initial.app_id = r"C:\Apps\Antigravity.exe".to_owned();
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::WindowDiscovered {
+            info: Box::new(initial),
+            at,
+        });
+    h.brain.drain_all(at);
+
+    let at = h.clock.advance_ms(1);
+    h.brain.push_platform_event(PlatformEvent::WindowDestroyed {
+        handle: PlatformWindowHandle(1),
+        at,
+    });
+    h.brain.drain_all(at);
+
+    // Switch to workspace "1", then reopen Antigravity under the same background PID 20964.
+    assert_eq!(h.run_ipc_sync(&["workspace", "1"]).exit_code, 0);
+    assert_eq!(kde_workspace(&h), "1");
+
+    let mut reopened = test_window(2, 20964, "Antigravity");
+    reopened.app_id = r"C:\Apps\Antigravity.exe".to_owned();
+    let at = h.clock.advance_ms(1);
+    h.brain
+        .push_platform_event(PlatformEvent::WindowCreated { info: reopened, at });
+    h.brain.drain_all(at);
+
+    assert_eq!(window_workspace_name(&h.brain, 2), "C");
+    assert_eq!(kde_workspace(&h), "C");
+    assert_eq!(
+        h.brain.world().global_focus().window,
+        h.brain.world().window_by_handle(PlatformWindowHandle(2))
+    );
+    h.brain.world().assert_invariants(true, true);
+}
+
+#[test]
 fn launch_preferences_reload_cannot_turn_existing_or_unknown_processes_into_launches() {
     let mut h =
         L4Harness::with_execution("config-version = 2", TargetProfile::LinuxKde, false, false);

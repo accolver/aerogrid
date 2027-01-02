@@ -3472,8 +3472,13 @@ impl DaemonBrain {
         // Only a live interactive launch of a fresh process switches the active workspace.
         let first_process_window =
             (is_adoption || eligible) && self.observe_process(info.pid, info.process_start_time);
+        // On Windows, Electron/Chromium and tray apps (e.g. Antigravity, Signal, Discord) keep
+        // their main process PID alive after closing windows and reuse it for newly created
+        // windows. Any interactive `WindowCreated` routed by an App Rule should follow focus
+        // to the destination workspace.
+        let follow_routed_launch = first_process_window || self.profile == TargetProfile::Windows;
         if interactive_launch
-            && first_process_window
+            && follow_routed_launch
             && routed
             && prev.workspace != target_ws
             && self.world.focus_window(wk, false)
