@@ -2093,10 +2093,9 @@ impl X11Worker {
             grab_click_to_focus(self.conn.as_ref(), prev);
         }
         self.clear_pending_globally_active(None);
-        let _ = self.conn.configure_window(
-            win,
-            &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-        );
+        let _ = self
+            .conn
+            .configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         let applied = apply_icccm_focus(
             self.conn.as_ref(),
             self.screen.root,

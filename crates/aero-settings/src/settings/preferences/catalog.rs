@@ -1,6 +1,4 @@
-use super::Kind::{
-    self, Choice, Labels, Layout, Link, List, Map, Number, Persistent, Toggle,
-};
+use super::Kind::{self, Choice, Labels, Layout, Link, List, Map, Number, Persistent, Toggle};
 
 pub(super) struct Field {
     pub page: &'static str,

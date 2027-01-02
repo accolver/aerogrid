@@ -208,7 +208,9 @@ pub fn set_login_item_systemd_blocking(
 /// stripping leading systemd command prefixes (`-`, `@`, `+`, `!`, `:`) and honoring
 /// single quotes, double quotes, and backslash escapes.
 fn parse_systemd_exec_start_executable(val: &str) -> Result<String, String> {
-    let rest = val.trim_start_matches(['-', '@', '+', '!', ':']).trim_start();
+    let rest = val
+        .trim_start_matches(['-', '@', '+', '!', ':'])
+        .trim_start();
     if rest.is_empty() {
         return Err("empty ExecStart command".to_owned());
     }
@@ -306,7 +308,11 @@ fn validate_managed_symlink_unit_text(unit: &str) -> Result<(), String> {
                 let exe = parse_systemd_exec_start_executable(val)
                     .map_err(|reason| format!("line {line_no}: invalid ExecStart: {reason}"))?;
                 let basename = (!exe.ends_with('/'))
-                    .then(|| Path::new(&exe).file_name().and_then(std::ffi::OsStr::to_str))
+                    .then(|| {
+                        Path::new(&exe)
+                            .file_name()
+                            .and_then(std::ffi::OsStr::to_str)
+                    })
                     .flatten();
                 if basename != Some(EXPECTED_DAEMON_BASENAME) {
                     return Err(format!(
@@ -691,7 +697,8 @@ mod tests {
         std::fs::write(&target_path, brew_unit).expect("write brew unit");
         symlink(&target_path, &unit_path).expect("symlink brew unit");
 
-        let rendered = render_systemd_user_unit(Path::new("/usr/bin/aerogrid-daemon")).expect("render");
+        let rendered =
+            render_systemd_user_unit(Path::new("/usr/bin/aerogrid-daemon")).expect("render");
         write_unit_file_safe(&config_base, &unit_dir, &unit_path, &rendered)
             .expect("valid symlink must be preserved");
 
@@ -722,7 +729,8 @@ mod tests {
         let unit_dir = config_base.join("systemd").join("user");
         std::fs::create_dir_all(&unit_dir).expect("create unit dir");
         let unit_path = unit_dir.join(SYSTEMD_UNIT_NAME);
-        let rendered = render_systemd_user_unit(Path::new("/usr/bin/aerogrid-daemon")).expect("render");
+        let rendered =
+            render_systemd_user_unit(Path::new("/usr/bin/aerogrid-daemon")).expect("render");
 
         // 1. Spoofed ExecStart with aerogrid-daemon only in a trailing comment.
         let spoofed = tmp.path().join("spoofed.service");
