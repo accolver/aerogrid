@@ -1482,19 +1482,27 @@ Item {
             const old = win.frameGeometry;
             const frame = Qt.rect(old.x, old.y, old.width, old.height);
             const size = resize ? r : frame;
+            // KWin can discard the move along with a below-minimum resize (#351).
+            const minimum = resize && win.minSize;
+            const width = Math.round(size.width);
+            const minWidth = minimum && Number.isFinite(minimum.width) && minimum.width > 0
+                ? Math.ceil(minimum.width) : 1;
             const rawTarget = Qt.rect(Math.round(r.x), Math.round(r.y),
-                                      Math.round(size.width), Math.round(size.height));
+                                      Math.max(minWidth, width), Math.round(size.height));
             const target = Qt.rect(rawTarget.x, rawTarget.y,
-                                   Math.max(1, rawTarget.width),
-                                   Math.max(1, rawTarget.height));
+                                   rawTarget.width, Math.max(1, rawTarget.height));
             // Settlement compares the original offer, even if a retry lost
             // resize permission and the actuator can only move the window.
             const distance = observed => Math.max(Math.abs(observed.x - target.x),
                 Math.abs(observed.y - target.y),
                 Math.abs(observed.width - Math.max(1, Math.round(r.width))),
                 Math.abs(observed.height - Math.max(1, Math.round(r.height))));
-            const stage = resize && root.crossOutputStage(frame, rawTarget);
-            const pulse = !stage && resize && !saved && op.unhide === false
+            // A provisional frame must also be outside the original offer's tolerance.
+            const canPrepare = resize && Number.isFinite(width) && width > 0;
+            const stage = canPrepare && Math.max(Math.abs(Math.round(frame.width) - width),
+                Math.abs(Math.round(frame.height) - rawTarget.height)) > 18
+                && root.crossOutputStage(frame, rawTarget);
+            const pulse = !stage && canPrepare && !saved && op.unhide === false
                 && op.is_floating === false && op.tx_gen > 0
                 && KWin.Workspace.activeWindow && KWin.Workspace.activeWindow !== win
                 && root.damagePulse(frame, rawTarget);

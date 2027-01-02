@@ -1050,6 +1050,35 @@ function fixture({root = {}, modalOverlay = {visible: true}} = {}) {
     return {root, sent, pollCall, eventBatchTimer, context};
 }
 
+test('KWin swaps the last two of seven tiles despite a 500px minimum (#351)', () => {
+    const {root, track, events} = minimizeFixture();
+    const origins = [0, 492, 984, 1476, 1967, 2458, 2949];
+    const windows = origins.map((x, i) => {
+        const win = track(String(i));
+        win.moveable = win.resizeable = true;
+        win.setMaximize = () => {};
+        win.minSize = {width: i ? 500 : 509};
+        let frame = {x, y: 539, width: win.minSize.width, height: 1394};
+        Object.defineProperty(win, 'frameGeometry', {
+            get: () => frame,
+            set(rect) {
+                // A refused resize can discard the accompanying move too.
+                if (i !== 5 || rect.width >= win.minSize.width) {
+                    frame = {...rect, width: Math.max(rect.width, win.minSize.width)};
+                }
+            },
+        });
+        return win;
+    });
+    root.executeCommand({type: 'ShowAndMove', ops: [6, 5].map(i => ({
+        internal_id: String(i), tx_gen: 2, is_floating: false, unhide: false,
+        target_rect: {x: origins[11 - i], y: 539, width: 491, height: 1394},
+    }))});
+    assert.deepEqual(windows.map(w => w.frameGeometry.x), [0, 492, 984, 1476, 1967, 2949, 2458]);
+    assert.deepEqual(events.filter(e => e.type === 'FrameApplied').map(e =>
+        [e.internal_id, e.observed_rect.x, e.observed_rect.width]), [['6', 2458, 500], ['5', 2949, 500]]);
+});
+
 for (const setter of ['setMaximize', 'desktops', 'tile', 'frameGeometry']) {
     test(`KWin hide during ${setter} supersedes the in-progress move`, () => {
         const {root, track, workspace, events} = minimizeFixture();
@@ -2059,6 +2088,29 @@ test('KWin damage pulse requires a visible unfocused tiled move on adjacent inte
         fx.win.setFrame({x: 644, y: 8, width: 628, height: 18});
         fx.move({target_rect: {x: 1288, y: 8, width: 628, height: 0}});
         assert.deepEqual(fx.win.writes, [{x: 1288, y: 8, width: 628, height: 1}], 'zeroHeightTarget');
+    }
+});
+
+test('KWin minimum width cannot authorize staging a zero-width request (#351)', () => {
+    const fx = stagingFixture();
+    const a = fx.managed('a');
+    a.minSize = {width: 500};
+    fx.move([{internal_id: 'a', tx_gen: 2, target_rect: {...T_RED, width: 0}}]);
+    assert.deepEqual(a.writes, [{...T_RED, width: 500}]);
+});
+
+test('KWin staging checks both the original and minimum-adjusted width (#351)', () => {
+    for (const [width, minimum, expected] of [
+        [624, 649.5, 650], // A new minimum must not make the old size look unsettled.
+        [650, 650, 650], // The effective move needs no resize.
+        [624, Infinity, 624],
+        [624, 500, 624],
+    ]) {
+        const fx = stagingFixture();
+        const a = fx.managed('a', {x: 8, y: 8, width, height: 384});
+        a.minSize = {width: minimum};
+        fx.move([{internal_id: 'a', tx_gen: 2, target_rect: T_RED}]);
+        assert.deepEqual(a.writes, [{...T_RED, width: expected}]);
     }
 });
 
