@@ -192,9 +192,13 @@ esac
 
     @patch.dict("os.environ", AEROGRID_GNOME_WAL_COLLISION="1")
     def test_collision_warning_keeps_only_sequences(self):
-        for collision, timeout in ((None, 2), (5, None)):
-            expected = dict(seq=58, collision=collision, timeout=timeout)
-            (self.work / "wal-warning.json").write_text(json.dumps(dict(expected, text="private")))
+        maximum = 2**64 - 1
+        for key in ("collision", "timeout"):
+            expected = dict(seq=58, collision=None, timeout=None)
+            expected[key] = maximum
+            warning = dict(expected, text="private")
+            warning[key] = str(maximum)
+            (self.work / "wal-warning.json").write_text(json.dumps(warning))
             self.assertEqual(self.capture()["warning"], expected)
 
     def test_collision_requires_two_authorized_hides_and_no_failed_dispatch(self):

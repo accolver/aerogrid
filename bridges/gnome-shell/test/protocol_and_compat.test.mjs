@@ -1322,7 +1322,7 @@ test('recovery retires a pending Gio connect and protects disconnected successor
     assert.equal(win.minimized, false);
 });
 
-test('GNOME tray groups workspace counts and retains legacy state and mode escape', async () => {
+function trayFixture() {
     class Menu {
         items = [];
         removeAll() { this.items = []; }
@@ -1346,6 +1346,32 @@ test('GNOME tray groups workspace counts and retains legacy state and mode escap
         state: { active_workspace: '1', enabled: true, workspaces: ['1', 'E', 'Z'],
             workspace_window_counts: counts, ...extra },
     });
+    return { menu, update, drain };
+}
+
+test('GNOME tray keeps WAL failure cause and exact sequence and plan within 56 characters', () => {
+    const { menu, update } = trayFixture();
+    const warning = text => {
+        update([], { wal_warning: text });
+        assert.equal(menu.items[0].sensitive, false);
+        const label = menu.items[0].label;
+        assert.ok(Array.from(label).length <= 56);
+        return label;
+    };
+    assert.equal(warning('WAL commit failed (plan=7, wal_seq=4): File exists (os error 17)'),
+        'WAL #4: EEXIST P7');
+    assert.equal(warning('WAL commit failed (plan=5, wal_seq=2): WAL commit exceeded bounded timeout (50ms)'),
+        'WAL #2: timeout P5');
+    const max = '18446744073709551615';
+    assert.equal(warning(`WAL commit failed (plan=${max}, wal_seq=${max}): WAL commit exceeded bounded timeout (50ms)`),
+        `WAL #${max}: timeout P${max}`);
+    assert.equal(warning('WAL commit failed (plan=7, wal_seq=4): File exists (os error 170)'),
+        'WAL Warning: WAL commit failed (plan=7, wal_seq=4): Fil…');
+    assert.equal(warning('other\nerror (os error 17)'), 'WAL Warning: other error (os error 17)');
+});
+
+test('GNOME tray groups workspace counts and retains legacy state and mode escape', async () => {
+    const { menu, update, drain } = trayFixture();
     update([0, 2, 1]);
     assert.deepEqual(menu.items.slice(0, 3).map(item => item.label),
         ['  E    2 windows', '  Z    1 window', 'Empty Workspaces']);

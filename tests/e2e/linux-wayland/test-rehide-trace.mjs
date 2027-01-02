@@ -4,6 +4,34 @@ import test from 'node:test';
 import {runInNewContext} from 'node:vm';
 import {toPlainRect} from '../../../bridges/gnome-shell/compat.js';
 
+test('GNOME observer publishes exact u64 WAL sequences with the matching frame', () => {
+    const source = readFileSync(new URL('observer.js', import.meta.url), 'utf8');
+    const files = new Map();
+    const GLib = {
+        getenv: key => key === 'AEROGRID_GNOME_WAL_COLLISION' ? '1' : null,
+        get_user_runtime_dir: () => '/private', build_filenamev: parts => parts.at(-1),
+        file_set_contents: (file, body) => files.set(file, JSON.parse(body)),
+        timeout_add: (_priority, _interval, callback) => callback,
+    };
+    const ws = {get_work_area_for_monitor: () => ({x: 0, y: 0, width: 800, height: 600})};
+    const global = {workspace_manager: {get_workspace_by_index: () => ws}, get_window_actors: () => []};
+    const label = {};
+    const menu = {_getMenuItems: () => [{label}]};
+    const Main = {panel: {statusArea: {aerogrid: {menu}}}, overview: {visible: false},
+        layoutManager: {primaryIndex: 0, monitors: [ws.get_work_area_for_monitor()]}};
+    const Observer = runInNewContext(
+        source.replace(/^import .*$/gm, '').replace('export default ', '') + '\nObserver',
+        {Extension: class {}, GLib, Main, global});
+    const observer = new Observer();
+    observer.enable();
+    const max = '18446744073709551615';
+    for (const [cause, collision, timeout] of [['EEXIST', max, null], ['timeout', null, max]]) {
+        label.text = `WAL #${max}: ${cause} P7`;
+        observer.timer();
+        assert.deepEqual(files.get('wal-warning.json'), {seq: files.get('frames.json').seq, collision, timeout});
+    }
+});
+
 test('Qt adoption separates requests, synchronous geometry and immediate replies from re-hide evidence', () => {
     const source = readFileSync(new URL('../../../bridges/gnome-shell/extension.js', import.meta.url), 'utf8');
     const shim = readFileSync(new URL('rehide-trace.js', import.meta.url), 'utf8');

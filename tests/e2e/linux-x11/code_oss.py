@@ -1,20 +1,20 @@
 """#29: VSCodium (Code OSS), not branded VS Code or a physical desktop."""
 
 import argparse
+from contextlib import ExitStack
 from functools import partial
 import json
 import os
 from pathlib import Path
 import signal
 import subprocess as sp
-import sys
 import tempfile
 import time
 
-from Xlib import X, XK, display, error
+from Xlib import X, XK, error
 from Xlib.ext import xtest
 
-from browser import wait_for_workspace
+from browser import isolate, wait_for_workspace
 
 
 def journal_matches(wal, daemon_pid, target, birth):
@@ -64,20 +64,9 @@ def transitions(wal, wm, targets, cli, sock, *, timeout=30):
                    diagnostic=diagnostic, timeout=timeout)
 
 
-def exercise(stack, binary, daemon, cli=None):
-    home = Path.home()
-    x = display.Display()
-    stack.callback(x.close)
-    auth = os.environ["XAUTHORITY"]
-    os.environ["XAUTHORITY"] = os.devnull
-    try:
-        display.Display().close()
-    except error.DisplayConnectionError:
-        pass
-    else:
-        raise RuntimeError("unauthenticated X connection succeeded")
-    finally:
-        os.environ["XAUTHORITY"] = auth
+def exercise(stack, home, binary, daemon, cli=None):
+    # Some xvfb-run implementations omit -auth. Require rejection of unauthenticated clients.
+    x = isolate(stack, home)
 
     def start(*args, env=None):
         child = sp.Popen(args, start_new_session=True, env=env)
@@ -268,16 +257,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not os.getuid():
         parser.error("requires a non-root account")
-    # Always launch a new authenticated display; never target an inherited desktop.
-    with tempfile.TemporaryDirectory(dir="/tmp") as home:
-        env = dict(PATH="/usr/bin:/bin", HOME=home, TMPDIR=home, XDG_RUNTIME_DIR=home,
-                   LANG="C.UTF-8", GDK_BACKEND="x11", NO_AT_BRIDGE="1")
-        sp.run(["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24 -nolisten tcp -noreset",
-                "dbus-run-session", "--", sys.executable, "-Bu", "-c",
-                "import sys; from contextlib import ExitStack\n"
-                "sys.path.insert(0, sys.argv[1]); from code_oss import exercise\n"
-                "with ExitStack() as stack:\n"
-                "    exercise(stack, *sys.argv[2:])",
-                Path(__file__).resolve().parent, args.codium.absolute(), args.daemon.absolute(),
-                *([args.diagnostic_cli.absolute()] if args.diagnostic_cli else [])],
-               env=env, cwd=home, check=True)
+    with tempfile.TemporaryDirectory(dir="/tmp") as home, ExitStack() as stack:
+        os.environ.clear()
+        os.environ["PATH"] = "/usr/bin:/bin"
+        exercise(stack, Path(home), args.codium.absolute(), args.daemon.absolute(),
+                 args.diagnostic_cli.absolute() if args.diagnostic_cli else None)

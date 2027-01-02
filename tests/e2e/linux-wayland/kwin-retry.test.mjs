@@ -7,6 +7,7 @@ import {runInNewContext} from 'node:vm';
 const qml = readFileSync(new URL('../../../bridges/kwin-plasma6/contents/ui/main.qml', import.meta.url), 'utf8');
 const push = qml.split('id: pushCall')[1].split('\n    }')[0];
 const poll = qml.split('id: pollCall')[1].split('\n    }')[0];
+const disconnectRestore = qml.split('id: disconnectRestoreTimer')[1].match(/onTriggered: (\{[\s\S]*?\n        \})/)[1];
 
 function minimizeFixture() {
     const events = [];
@@ -57,6 +58,27 @@ function minimizeFixture() {
     return {root, track, hide, show, events, activations, workspace, focus, later, receipts,
         modalOverlay};
 }
+
+test('KWin ActivateWindow falls back from a stale ID to a normal PID match in Workspace.windows', () => {
+    const {root, workspace, track, later} = minimizeFixture();
+    const stale = track('stale');
+    stale.pid = 41;
+    const target = {pid: 42, normalWindow: true, minimized: true};
+    workspace.windows = [stale, {pid: 42, normalWindow: true, deleted: true},
+        {pid: 42, normalWindow: true, dock: true}, {pid: 42, dialog: true}, target];
+    Object.defineProperty(workspace, 'windowList', {
+        get() { assert.fail('the declarative wrapper only exposes Workspace.windows'); },
+    });
+    root.executeCommand({type: 'ActivateWindow', internal_id: 'stale', pid: 42});
+    assert.equal(workspace.activeWindow, target);
+    assert.equal(target.minimized, false);
+    workspace.activeWindow = null;
+    later.shift()();
+    assert.equal(workspace.activeWindow, target);
+    workspace.activeWindow = null;
+    root.executeCommand({type: 'ActivateWindow', pid: 43});
+    assert.equal(workspace.activeWindow, null);
+});
 
 test('RestoreAll retries only the refused window and reports both release generations', () => {
     const {root, track, hide, events, workspace} = minimizeFixture();
@@ -366,7 +388,6 @@ test('KWin discovers late orphans after an empty pass and cannot target a reused
 });
 
 test('KWin disconnect watchdog cannot clean up shortcuts or spend retries after reconnect', () => {
-    const source = qml.split('id: disconnectRestoreTimer')[1].match(/onTriggered: (\{[\s\S]*?\n        \})/)[1];
     for (const reset of ['overlay', 'connected', 'floor', 'epoch', 'none']) {
         const {root, track, hide, modalOverlay} = minimizeFixture();
         const a = track('a');
@@ -387,7 +408,7 @@ test('KWin disconnect watchdog cannot clean up shortcuts or spend retries after 
             } else if (reset === 'epoch') root.daemonEpoch++;
             else if (reset === 'floor') root.snapshotFloor++;
         };
-        runInNewContext(`(() => ${source})()`, {root});
+        runInNewContext(`(() => ${disconnectRestore})()`, {root});
         assert.equal(a.minimized, reset === 'overlay', reset);
         assert.equal(b.minimized, reset !== 'none', reset);
         if (reset === 'connected') {
@@ -397,6 +418,66 @@ test('KWin disconnect watchdog cannot clean up shortcuts or spend retries after 
         assert.equal(cleanups, reset === 'none' ? 1 : 0, reset);
         assert.equal(root.recoveryAttempts, reset === 'connected' ? 0 : reset === 'none' ? 2 : 1, reset);
     }
+});
+
+test('KWin reconnect and immediate disconnect during recovery preserve the new hide and all three retries', () => {
+    const windows = minimizeFixture();
+    const {root, context} = fixture(windows);
+    const timer = context.disconnectRestoreTimer;
+    timer.restart = timer.start;
+    const fail = runInNewContext(`(${poll.split('onFailed: ')[1].trim()})`, context);
+    const recover = runInNewContext(`(() => ${disconnectRestore})`, context);
+    function fire() {
+        assert.equal(timer.running, true);
+        timer.stop();
+        recover();
+    }
+    let cleanups = 0;
+    root.startKGlobalAccelCleanup = () => cleanups++;
+    const a = windows.track('a'), b = windows.track('b');
+    windows.hide('a', 'b');
+    root.startPoll();
+    fail();
+    root.startPoll();
+    const floor = root.snapshotFloor;
+    const saved = root.hiddenSavedFlags.b;
+    const attemptBeforeReconnect = root.windowSignals.b.attempt;
+    // The outstanding snapshot succeeds inside the first native setter. The
+    // next ordinary poll fails before that setter returns, at the same floor.
+    a.afterWrite = () => {
+        root.pollFinished([JSON.stringify({daemon_epoch: 7, seq: 1, superseded: false,
+            resync_required: false, commands: [
+                {type: 'UpdateRuntimeConfig', wm_active: true},
+                {type: 'HideAndFocus', hides: [{internal_id: 'b', tx_gen: 1}]},
+            ]})]);
+        fail();
+    };
+    fire();
+    assert.equal(root.snapshotFloor, floor);
+    assert.equal(root.connected, false);
+    assert.equal(root.wmActive, true);
+    assert.deepEqual([a.minimized, a.skipTaskbar, a.skipSwitcher], [false, true, true]);
+    assert.notEqual(root.windowSignals.b.attempt, attemptBeforeReconnect);
+    assert.equal(root.hiddenSavedFlags.b, saved);
+    assert.equal(saved.hideGen, 1);
+    assert.deepEqual([b.minimized, b.skipTaskbar, b.skipSwitcher], [true, true, true]);
+    assert.equal(cleanups, 0);
+    assert.equal(root.recoveryAttempts, 0);
+    b.refuse = true;
+    for (const attempt of [1, 2]) {
+        fire();
+        assert.equal(root.recoveryAttempts, attempt);
+        assert.equal(root.hiddenSavedFlags.b, saved);
+        assert.equal(b.minimized, true);
+    }
+    b.refuse = false;
+    fire();
+    assert.equal(root.recoveryAttempts, 3);
+    assert.equal(timer.running, false);
+    for (const win of [a, b]) {
+        assert.deepEqual([win.minimized, win.skipTaskbar, win.skipSwitcher, win.skipPager], [false, false, false, true]);
+    }
+    assert.deepEqual(Object.keys(root.hiddenSavedFlags), []);
 });
 
 test('KWin stale recovery cannot release or certify a sibling re-hidden at the same generation', () => {
@@ -940,13 +1021,13 @@ test('KWin external unminimize preceding show wins even with its notification de
     assert.equal(a.skipTaskbar, false);
 });
 
-function fixture() {
+function fixture({root = {}, modalOverlay = {visible: true}} = {}) {
     const sent = [];
-    const root = {
+    Object.assign(root, {
         connected: true, bridgeId: 'one', daemonEpoch: 7, batchSerial: 0, wmActive: true, focusFence: 0,
         pushFailCount: 0, inFlightBatch: '', pendingEvents: [{type: 'FullSnapshot'}],
         trackedWindows: {}, windowSignals: {}, latestFocusGen: 0, lifetime: {live: true}, snapshotMonitors: () => [],
-    };
+    });
     const pushCall = {call() { sent.push(this.arguments[0]); }};
     const pollCall = {call() {}};
     const eventBatchTimer = {start() { this.running = true; }};
@@ -954,7 +1035,7 @@ function fixture() {
         reconnectTimer: {start() { this.running = true; }},
         cleanupRetryTimer: {restart() { this.running = true; }, stop() { this.running = false; }},
         disconnectRestoreTimer: {start() { this.running = true; }, stop() { this.running = false; }},
-        modalFocusTimer: {stop() {}}, modalOverlay: {visible: true}};
+        modalFocusTimer: {stop() {}}, modalOverlay};
     for (const name of ['flushEvents', 'startPoll', 'closeModalOverlay', 'recoveryFence', 'verifiedRelease', 'handlePollEnvelope', 'executeCommand',
         'applyShowMove', 'crossOutputStage', 'outputForFrame', 'queueEvent', 'affectsGrab', 'pollFailed',
         'isInternalOverlay', 'isModalOverlayWindow']) {

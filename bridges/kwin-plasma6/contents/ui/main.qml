@@ -1847,9 +1847,7 @@ Item {
                 let win = cmd.internal_id ? root.trackedWindows[cmd.internal_id] : null;
                 if (!win || win.deleted || Number(win.pid) !== pid) {
                     win = null;
-                    const list = typeof KWin.Workspace.windowList === "function"
-                        ? KWin.Workspace.windowList()
-                        : (KWin.Workspace.windows || []);
+                    const list = KWin.Workspace.windows;
                     for (let i = 0; i < list.length; i++) {
                         const w = list[i];
                         if (w && !w.deleted && Number(w.pid) === pid

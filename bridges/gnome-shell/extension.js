@@ -76,6 +76,19 @@ function truncateTrayLabel(text, maxChars = TRAY_WARNING_MAX_CHARS) {
     return `${chars.slice(0, maxChars - 1).join('').trimEnd()}…`;
 }
 
+function walWarningLabel(warning) {
+    // Keep the cause visible even with two 20-digit IDs; never round them through Number.
+    const match = String(warning).match(/^WAL commit failed \(plan=(\d{1,20}), wal_seq=(\d{1,20})\): (.+)$/);
+    if (match) {
+        const [, plan, seq, reason] = match;
+        if (reason.endsWith('(os error 17)'))
+            return `WAL #${seq}: EEXIST P${plan}`;
+        if (/^WAL commit exceeded bounded timeout \(\d+ms\)$/.test(reason))
+            return `WAL #${seq}: timeout P${plan}`;
+    }
+    return truncateTrayLabel(`WAL Warning: ${warning}`);
+}
+
 export default class AeroGridGnomeBridge extends Extension {
     enable() {
         this._destroyed = false;
@@ -433,9 +446,7 @@ export default class AeroGridGnomeBridge extends Extension {
 
         this._indicator.menu.removeAll();
         if (state.wal_warning) {
-            const walWarn = new PopupMenu.PopupMenuItem(
-                truncateTrayLabel(`WAL Warning: ${state.wal_warning}`)
-            );
+            const walWarn = new PopupMenu.PopupMenuItem(walWarningLabel(state.wal_warning));
             walWarn.setSensitive(false);
             this._indicator.menu.addMenuItem(walWarn);
         }

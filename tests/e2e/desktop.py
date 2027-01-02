@@ -1037,7 +1037,7 @@ modal-overlay = true
                     def timeout_confirmed():
                         data = hidden()
                         warning = json.loads((work / "wal-warning.json").read_text())
-                        return (data and warning["seq"] == data["seq"] and warning["timeout"] == 2
+                        return (data and warning["seq"] == data["seq"] and warning["timeout"] == "2"
                                 and warning["collision"] is None
                                 and json.loads(wal.read_text())["wal_seq"] == 3)
 
@@ -1058,7 +1058,7 @@ modal-overlay = true
                         if not data or data["seq"] <= parked["seq"]:
                             return None
                         warning = json.loads((work / "wal-warning.json").read_text())
-                        if (warning.get("seq") != data["seq"] or warning.get("collision") != visible_seq + 2
+                        if (warning.get("seq") != data["seq"] or warning.get("collision") != str(visible_seq + 2)
                                 or warning["timeout"] is not None):
                             return None
                         return data if json.loads(wal.read_text())["wal_seq"] == visible_seq + 3 else None

@@ -64,7 +64,9 @@ class DocumentLifecycle(unittest.TestCase):
                 redirect_stdout(output), ExitStack() as stack:
             writer, tag = browser.lifecycle_channel(stack)
             writer.write(f'[1:INFO:CONSOLE:3] "{tag} merge start 1", source: private\n'.encode())
-            writer.write(b"x" * 300000)
+            # F_SEAL_GROW can reject a write crossing EOF without a partial write.
+            remaining = 256 * 1024 - writer.tell()
+            self.assertEqual(writer.write(b"x" * remaining), remaining)
             with self.assertRaises(OSError):
                 writer.write(b"x")
             raise RuntimeError("selection failed")

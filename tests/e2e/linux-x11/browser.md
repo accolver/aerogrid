@@ -21,6 +21,30 @@ python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium targe
 python3 tests/e2e/linux-x11/browser.py chromium /usr/lib/chromium/chromium target/debug/aerogrid-daemon --merge-source direct-short
 ```
 
+## VSCodium on containerized Xvfb (#185)
+
+For the related Code OSS fixture, start the disposable rootless Podman
+container with `--shm-size=512m`. Keep `/dev/shm` private; do not share host
+IPC or desktop sockets. Run as a non-root user with the sandbox enabled:
+
+```sh
+python3 -Bu tests/e2e/linux-x11/code_oss.py /path/to/codium target/debug/aerogrid-daemon \
+  --diagnostic-cli target/debug/aerogrid
+```
+
+If `new editor` times out **after** `remap A`, check `df -k /dev/shm` during
+execution, not just after teardown. A successful remap does not establish
+that the Electron renderer can still open an editor.
+
+On Fedora 42 with VSCodium 1.143.17232 and debug daemon SHA-256 prefix
+`1b4b851f2f7f`, four runs alternated 63 and 512 MiB free in the same private
+512 MiB mount. Both low-space runs passed both remaps, logged `CodeWindow:
+detected unresponsive` and timed out on the second `new editor` check. The
+lowest sampled free space was 32 and 132 KiB respectively. Both 512 MiB runs
+passed the original editor, journal and watchdog checks, restoring both
+1920×1080 frames. This is a tested allocation, not a minimum or an explanation
+for timeouts during remap.
+
 ## Hosted smoke (#85)
 
 `x11-chrome.yml` runs on selected X11 pull-request paths or manual dispatch.
