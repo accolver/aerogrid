@@ -339,7 +339,9 @@ pub fn classify_wayland_window_full(
 
     // Stage 2: Default-floating heuristics (dialogs, attached sheets, transients, fixed-size, PiP).
     let base_decision = if snapshot.is_attached_dialog
-        || (snapshot.compositor == WaylandCompositor::KdeKwin && snapshot.is_browser_extension)
+        || (snapshot.compositor == WaylandCompositor::KdeKwin
+            && (snapshot.is_browser_extension
+                || (canonical_app_id == "steam" && snapshot.title == "Friends List")))
         || snapshot.is_modal
         || snapshot.is_transient
         || snapshot.window_type.is_floating_type()
@@ -410,6 +412,25 @@ fn is_picture_in_picture(app_lower: &str, snapshot: &WaylandWindowSnapshot) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steam_friends_does_not_float_other_normal_windows() {
+        use WaylandCompositor::{GnomeMutter, KdeKwin};
+        for (compositor, app, title) in [
+            (KdeKwin, "steam", "Steam"),
+            (KdeKwin, "steam", "Friends List Settings"),
+            (KdeKwin, "other", "Friends List"),
+            (GnomeMutter, "steam", "Friends List"),
+        ] {
+            let snapshot = WaylandWindowSnapshot {
+                compositor,
+                app_id: app.to_owned(),
+                title: title.to_owned(),
+                ..Default::default()
+            };
+            assert_eq!(classify_wayland_window(&snapshot), WindowDecision::Tile);
+        }
+    }
 
     #[test]
     fn canonicalize_strips_desktop_suffix_and_whitespace() {
