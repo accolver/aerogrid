@@ -69,6 +69,13 @@ pub fn should_merge_defaults_for_disk_path(path: Option<&Path>) -> bool {
 
 /// Runs configuration discovery and reads the resolved TOML file (or embedded default) off-Brain.
 pub fn load_config_source_blocking(explicit: Option<&Path>) -> Result<LoadedConfigSource, String> {
+    load_source(explicit, None)
+}
+
+pub(crate) fn load_source(
+    explicit: Option<&Path>,
+    limit: Option<u64>,
+) -> Result<LoadedConfigSource, String> {
     match discover_config_file_from_env(explicit) {
         ConfigDiscovery::DefaultEmbedded => {
             let raw_toml = aero_config::DEFAULT_CONFIG_TOML.to_owned();
@@ -85,8 +92,28 @@ pub fn load_config_source_blocking(explicit: Option<&Path>) -> Result<LoadedConf
         }
         ConfigDiscovery::File(path) => {
             let abs = std::path::absolute(&path).unwrap_or(path);
-            let raw_toml = fs::read_to_string(&abs)
-                .map_err(|err| format!("Failed to read config file '{}': {err}", abs.display()))?;
+            let raw_toml = if let Some(max) = limit {
+                use std::io::Read;
+                let file = open_regular(&abs).map_err(|e| e.to_string())?;
+                let metadata = file.metadata().map_err(|e| e.to_string())?;
+                if !metadata.is_file() || metadata.len() > max {
+                    return Err(format!(
+                        "Expected a regular config file of at most {max} bytes (no symlinks)"
+                    ));
+                }
+                let mut raw = String::new();
+                file.take(max + 1)
+                    .read_to_string(&mut raw)
+                    .map_err(|e| e.to_string())?;
+                if raw.len() as u64 > max {
+                    return Err("Config exceeds size limit".into());
+                }
+                raw
+            } else {
+                fs::read_to_string(&abs).map_err(|err| {
+                    format!("Failed to read config file '{}': {err}", abs.display())
+                })?
+            };
             let content_hash = *blake3::hash(raw_toml.as_bytes()).as_bytes();
             let merge_defaults = should_merge_defaults_for_disk_path(Some(&abs));
             Ok(LoadedConfigSource {
@@ -96,6 +123,31 @@ pub fn load_config_source_blocking(explicit: Option<&Path>) -> Result<LoadedConf
                 merge_defaults,
             })
         }
+    }
+}
+
+fn open_regular(path: &Path) -> std::io::Result<fs::File> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::other(
+            "Expected a regular config file (no symlinks)",
+        ));
+    }
+    // Check the handle too: a concurrent rename can replace the checked file.
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        let flags =
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+        Ok(open(path, flags, Mode::empty())?.into())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
     }
 }
 

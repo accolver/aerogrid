@@ -47,6 +47,10 @@
 
 Exact initial-title `[window-launch]` preferences are an AeroGrid extension: an app ID alone cannot distinguish Steam's main client from Friends List. They change neither upstream callback syntax nor configs without the key. Their initial placement and simple callback precedence are specified in §4.
 
+`agent` and `mcp` are AeroGrid-only local CLI entry points (§5.3) for
+machine-readable discovery, validated editing and agent access. Neither is
+available inside bindings, `eval`, or the daemon command protocol.
+
 Desktop Settings adds optional `workspace-labels`, `workspace-default-monitor`, `window-launch` and exact-ID `app-launch` tables
 as AeroGrid-only keys (§4). Legacy files require a separate AeroGrid copy before
 using these extensions. None of them synthesize shell commands or callbacks.
@@ -597,6 +601,43 @@ All **45 upstream commands** (+ aliases `move-through`, `move-workspace-to-displ
   - `subscribe`: `send_initial = true` default (`--no-send-initial`), initial `focused-workspace-changed` has `prevWorkspace == workspace`, skips `window-detected`/`binding-triggered`, sorted keys, runs even during `enable off`, backed by per-subscriber **`Arc<Mutex<RingBuf<ServerEvent, 256>>> + tokio::sync::Notify`** (truly drops oldest on overflow).
 
 ---
+
+### 5.3 Local agent tools
+
+The CLI launches only a canonical sibling with inherited stdio: the daemon
+executable on Unix (`AeroGridDaemon` in the app), or `aerogrid-settings.exe`
+on Windows (always `uiAccess=false`, including the UIAccess MSI). The shared
+`aero-daemon` library handles this mode before starting any UI, runtime, locks
+or backend. No PATH search, network listener, shell wrapper or IPC change.
+`agent` makes one JSON call; `mcp` accepts sequential newline-delimited MCP
+requests with bounded frames, ping and tools. Support 2026-07-28 discovery
+and per-request metadata, plus 2025-11-25 and earlier initialized sessions.
+Notifications never execute tools. Returned titles and TOML are untrusted data.
+
+An exhaustive command policy gates listing **and** invocation. Five object
+lists, catalog, embedded defaults and offline validation are public. Control
+permits desktop changes (including closing windows and triggering existing
+hooks). Config read permits effective queries and local source access. Config
+write implies read and allows reload; it grants code execution through hooks,
+including auto-reload, independently of daemon read-only mode. Sensitive
+access implies control and read because eval, callbacks and bindings can
+invoke other commands; it also exposes environment variables. Streaming,
+recovery and bridge installation stay CLI-only; exec-and-forget is config-only.
+Use parsed argv with explicit stdin and targets, normal IPC peer checks,
+token discovery and timeouts. Fail closed on token lookup errors other than
+absence; require a token when explicitly configured. Require IPC v2 even without a token to prevent
+v1 fallback replaying an ambiguous mutation.
+
+Use JSON-only custom list formats (64 tokens maximum, 4096 bytes of list
+arguments) to prevent multiplying literal text and alignment by row count.
+Cap input at 1 MiB, serialized MCP output at 16 MiB, TOML at 128 KiB and
+expanded key paths and diagnostic estimates at 512 KiB each.
+Only the launcher may specify the local config path. Use normal discovery
+otherwise. Require bounded regular files, no final symlinks or legacy writes.
+Bind edits to the source path, resolved destination, existence and content.
+Validate all profiles with no inherited environment and reject any errors
+before using the Settings writer's lock, stale checks and atomic replacement.
+Persisting does not explicitly reload. See [agent usage](docs/agents.md).
 
 ## 6. Platform Boundary (`aero-platform`), 2-Lane Brain Actor & Dual Echo FSMs (`aero-daemon`)
 

@@ -1,5 +1,5 @@
 //! Shared disk operations for the native configuration editors.
-use crate::{LoadedConfigSource, load_config_source_blocking};
+use crate::LoadedConfigSource;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ pub struct Document {
     target: PathBuf,
     pub original: LoadedConfigSource,
     explicit: bool,
+    limit: Option<u64>,
     pub tabs: bool,
 }
 
@@ -110,7 +111,17 @@ impl Document {
     }
 
     pub fn open(path: Option<&Path>, explicit: bool, tabs: bool) -> Result<Self> {
-        let original = load_config_source_blocking(if explicit { path } else { None })?;
+        Self::load(path, explicit, tabs, None)
+    }
+
+    pub(crate) fn load(
+        path: Option<&Path>,
+        explicit: bool,
+        tabs: bool,
+        limit: Option<u64>,
+    ) -> Result<Self> {
+        let original =
+            crate::config_discovery::load_source(if explicit { path } else { None }, limit)?;
         if original.active_path.as_deref() != path || explicit && path.is_none() {
             return Err(
                 "The active config path changed. Run `aerogrid reload-config` and try again."
@@ -128,15 +139,17 @@ impl Document {
             target,
             original,
             explicit,
+            limit,
             tabs,
         })
     }
 
     pub fn check_source(&self) -> Result<()> {
-        let current = Self::open(
+        let current = Self::load(
             self.original.active_path.as_deref(),
             self.explicit,
             self.tabs,
+            self.limit,
         )?;
         if current.file != self.file
             || current.target != self.target
@@ -145,6 +158,21 @@ impl Document {
             return Err("The config changed on disk. Reopen it before saving.".into());
         }
         Ok(())
+    }
+
+    pub(crate) fn revision(&self) -> Result<String> {
+        let mut hash = blake3::Hasher::new();
+        hash.update(&[u8::from(self.original.active_path.is_some())]);
+        let parent = io(fs::canonicalize(
+            self.target.parent().ok_or("Missing config directory")?,
+        ))?;
+        for path in [&self.file, &parent, &self.target] {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            hash.update(&bytes.len().to_le_bytes());
+            hash.update(bytes);
+        }
+        hash.update(&self.original.content_hash);
+        Ok(hash.finalize().to_hex().to_string())
     }
 
     pub fn persist_validated(&self, raw: &str) -> Result<()> {

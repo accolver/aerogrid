@@ -39,6 +39,9 @@ tokio.workspace = true
 toml_edit.workspace = true
 tempfile.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 resvg = { version = "0.45.1", default-features = false }
 aero-backend-linux-wayland.workspace = true

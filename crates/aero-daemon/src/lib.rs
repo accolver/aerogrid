@@ -3,6 +3,7 @@
 //! `aero-daemon` library crate: 2-lane Brain actor, Dual Echo-Suppression FSMs,
 //! off-Brain `PlanCoordinator`, 2-phase atomic WAL, and config watcher (`TDD.md §6, §10`).
 
+pub mod agent;
 pub mod app_rules;
 pub mod brain;
 pub mod config_discovery;

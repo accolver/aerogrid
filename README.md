@@ -100,6 +100,28 @@ The binaries are in `target/release/`. Building does not install a desktop bridg
 
 ---
 
+## Use AeroGrid with an AI agent
+
+Add this entry to a local MCP client's configuration. Use an absolute path
+to `aerogrid` if the client doesn't inherit your shell's `PATH`.
+
+```json
+{
+  "mcpServers": {
+    "aerogrid": { "command": "aerogrid", "args": ["mcp"] }
+  }
+}
+```
+
+Try “List my windows by workspace” or “Check this TOML on all five
+platform profiles.” The default tools inspect the desktop and validate
+proposals. Add `--allow-control` to move windows, `--allow-config-read`
+to inspect your settings, or `--allow-config-write` to preview, save and
+reload changes. **Only grant write access to trusted agents:** settings
+can run commands. The CLI offers the same tools through `aerogrid agent`.
+
+See the [agent guide](docs/agents.md) for examples, permissions and troubleshooting.
+
 ## Settings and app preferences
 
 Open **Settings…** from the tray, or launch `aerogrid-settings` directly

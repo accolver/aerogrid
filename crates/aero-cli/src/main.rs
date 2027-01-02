@@ -22,11 +22,23 @@ fn dispatch(args: &[String]) -> i32 {
         Some("-h" | "--help") if args.len() == 1 => {
             println!(
                 "aerogrid {} (IPC protocol v{PROTOCOL_VERSION_V2})\n\
-                 USAGE: aerogrid [-h|--help] [-v|--version] <subcommand> [<args>...]",
+                 USAGE: aerogrid [-h|--help] [-v|--version] <subcommand> [<args>...]\n\
+                 Use <subcommand> --help for syntax.\n\
+                 agent  Discover commands, call tools and edit TOML as JSON\n\
+                 mcp    Start a local MCP server on stdin/stdout (inspection by default)",
                 env!("CARGO_PKG_VERSION")
             );
+            for kind in aero_cli_args::CmdKind::ALL {
+                if *kind != aero_cli_args::CmdKind::ExecAndForget {
+                    println!("  {}", kind.as_str());
+                }
+            }
             ExitCode::Success.as_i32()
         }
+        Some("mcp" | "agent") => launch_agent(args).unwrap_or_else(|err| {
+            eprintln!("ERROR: cannot launch AeroGrid agent host beside the CLI: {err}");
+            ExitCode::Error.as_i32()
+        }),
         Some("-v" | "--version") if args.len() == 1 => {
             println!("aerogrid CLI client version: {}", env!("CARGO_PKG_VERSION"));
             ExitCode::Success.as_i32()
@@ -35,6 +47,41 @@ fn dispatch(args: &[String]) -> i32 {
         Some("true") if args.len() == 1 => ExitCode::Success.as_i32(),
         Some("false") if args.len() == 1 => ExitCode::False.as_i32(),
         Some(_) => dispatch_command(args),
+    }
+}
+
+fn launch_agent(args: &[String]) -> io::Result<i32> {
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let dir = exe.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    // Windows MSI daemons may have UIAccess. Settings always runs without it.
+    let name = if cfg!(windows) {
+        "aerogrid-settings.exe"
+    } else if cfg!(target_os = "macos") && dir.ends_with("Contents/MacOS") {
+        "AeroGridDaemon"
+    } else {
+        "aerogrid-daemon"
+    };
+    let host = dir.join(name);
+    if host.canonicalize()? != host {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut command = Command::new(host);
+    command.arg("--agent").args(args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(command.exec())
+    }
+    #[cfg(not(unix))]
+    {
+        use std::process::Stdio;
+        Ok(command
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()?
+            .code()
+            .unwrap_or(2))
     }
 }
 

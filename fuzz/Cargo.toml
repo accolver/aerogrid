@@ -18,6 +18,13 @@ aero-platform = { path = "../crates/aero-platform" }
 serde_json = "1.0"
 
 [[bin]]
+name = "fuzz_mcp"
+path = "fuzz_targets/fuzz_mcp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_kwin_batch"
 path = "fuzz_targets/fuzz_kwin_batch.rs"
 test = false

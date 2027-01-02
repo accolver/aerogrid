@@ -3827,6 +3827,10 @@ const fn default_host_profile() -> aero_config::TargetProfile {
 }
 
 fn main() -> StdExitCode {
+    #[cfg(unix)]
+    if let Some(code) = aero_daemon::agent::dispatch() {
+        return code;
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--settings")) {
         return match aero_daemon::desktop::run_settings(std::env::args_os().skip(1)) {
             Ok(status) if status.success() => StdExitCode::SUCCESS,
