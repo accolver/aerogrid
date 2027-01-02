@@ -154,12 +154,24 @@ const WTS_SESSION_LOCK: usize = 0x7;
 const WTS_SESSION_UNLOCK: usize = 0x8;
 const WTS_REMOTE_CONNECT: usize = 0x3;
 
-/// CREATE often precedes visibility. Only its first matching SHOW/foreground
-/// can complete a launch; activation and restoration alone are not evidence.
+const DWM_CLOAKED_APP: u32 = 0x1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingCreateEntry {
+    owner: (u32, u64),
+    saw_app_cloak_or_show: bool,
+}
+
+/// CREATE often precedes visibility (or arrives while an app is `DWM_CLOAKED_APP` /
+/// `ShowWindow(SW_HIDE)` during Electron/WinUI 3 initialization). Only the first
+/// matching manageable SHOW/foreground (or UNCLOAKED after app-cloaked CREATE/SHOW)
+/// can complete a launch; activation, tray restore, and virtual-desktop uncloak alone
+/// are not evidence.
 #[derive(Default)]
-struct PendingCreates(HashMap<u64, (u32, u64)>);
+struct PendingCreates(HashMap<u64, PendingCreateEntry>);
 
 impl PendingCreates {
+    #[cfg(test)]
     fn observe(
         &mut self,
         event: u32,
@@ -167,18 +179,72 @@ impl PendingCreates {
         owner: (u32, u64),
         waiting_for_show: bool,
     ) -> bool {
-        let previous = self.0.remove(&handle);
+        self.observe_with_cloak(event, handle, owner, waiting_for_show, false)
+    }
+
+    fn observe_with_cloak(
+        &mut self,
+        event: u32,
+        handle: u64,
+        owner: (u32, u64),
+        waiting_for_show: bool,
+        app_cloaked: bool,
+    ) -> bool {
         match event {
             EVENT_OBJECT_CREATE if waiting_for_show => {
+                self.0.remove(&handle);
                 // Bound memory even if an application leaks invisible HWNDs.
                 if owner.0 != 0 && self.0.len() < 4096 {
-                    self.0.insert(handle, owner);
+                    self.0.insert(
+                        handle,
+                        PendingCreateEntry {
+                            owner,
+                            saw_app_cloak_or_show: app_cloaked,
+                        },
+                    );
                 }
                 false
             }
-            EVENT_OBJECT_CREATE => true,
-            EVENT_OBJECT_SHOW | EVENT_SYSTEM_FOREGROUND => previous == Some(owner),
-            _ => false,
+            EVENT_OBJECT_CREATE => {
+                self.0.remove(&handle);
+                true
+            }
+            EVENT_OBJECT_SHOW | EVENT_SYSTEM_FOREGROUND => {
+                if waiting_for_show {
+                    match self.0.get_mut(&handle) {
+                        Some(entry) if entry.owner == owner => {
+                            entry.saw_app_cloak_or_show = true;
+                        }
+                        Some(_) => {
+                            self.0.remove(&handle);
+                        }
+                        None => {}
+                    }
+                    return false;
+                }
+                self.0
+                    .remove(&handle)
+                    .is_some_and(|entry| entry.owner == owner)
+            }
+            EVENT_OBJECT_UNCLOAKED => {
+                if waiting_for_show {
+                    if self
+                        .0
+                        .get(&handle)
+                        .is_some_and(|entry| entry.owner != owner)
+                    {
+                        self.0.remove(&handle);
+                    }
+                    return false;
+                }
+                self.0
+                    .remove(&handle)
+                    .is_some_and(|entry| entry.owner == owner && entry.saw_app_cloak_or_show)
+            }
+            _ => {
+                self.0.remove(&handle);
+                false
+            }
         }
     }
 }
@@ -1954,13 +2020,17 @@ fn handle_object_show_event(state: &mut MessagePumpState, hwnd: HWND, event: u32
     if let Some(win) = snapshot_window(hwnd) {
         let classification = classify_win32_window_full(&win.snapshot);
         let managed = classification.effective_decision().is_managed();
-        // CREATE may arrive before the first nonempty frame as well as before
-        // visibility. Never carry a minimized or cloaked window into a restore.
-        let created = state.pending_creates.observe(
+        let app_cloaked = win.snapshot.cloak_bits == DWM_CLOAKED_APP;
+        let shell_or_other_cloaked = win.snapshot.cloak_bits != 0 && !app_cloaked;
+        // CREATE may arrive before the first nonempty frame, before visibility, or while
+        // app-cloaked (`DWM_CLOAKED_APP`) during WinUI 3 / Electron startup. Never carry a
+        // minimized or shell/virtual-desktop-cloaked window into a restore.
+        let created = state.pending_creates.observe_with_cloak(
             event,
             raw_handle,
             (win.snapshot.host.pid, win.process_start_time),
-            !managed && !win.snapshot.iconic && win.snapshot.cloak_bits == 0,
+            !managed && !win.snapshot.iconic && !shell_or_other_cloaked,
+            app_cloaked,
         );
         if managed && classification.app.pid != 0 {
             let info = window_creation_info_from_enumerated(&win, &classification);
@@ -2058,10 +2128,10 @@ unsafe extern "system" fn win_event_proc(
         // SAFETY: Thread 2 exclusively owns `MessagePumpState` while `PUMP_STATE` is non-null.
         let state = unsafe { &mut *state_ptr };
 
-        if matches!(
-            event,
-            EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY | EVENT_SYSTEM_MINIMIZESTART
-        ) {
+        // Only drop pending creates on destroy or minimize-before-show — NOT on pre-show
+        // `EVENT_OBJECT_HIDE`, which Electron/Chromium emit during `BrowserWindow({ show: false })`
+        // initialization before the window is ever shown or managed.
+        if matches!(event, EVENT_OBJECT_DESTROY | EVENT_SYSTEM_MINIMIZESTART) {
             state.pending_creates.0.remove(&(hwnd as usize as u64));
         }
         match event {
@@ -2246,6 +2316,18 @@ mod tests {
         assert!(!pending.observe(EVENT_OBJECT_UNCLOAKED, 3, owner, false));
         assert!(!pending.observe(EVENT_OBJECT_CREATE, 4, owner, true));
         assert!(!pending.observe(EVENT_OBJECT_SHOW, 4, (42, 5678), false));
+
+        // Electron/Chromium startup: CREATE -> unmanaged SHOW (0x0 / disabled) -> managed FOREGROUND.
+        assert!(!pending.observe_with_cloak(EVENT_OBJECT_CREATE, 5, owner, true, false));
+        assert!(!pending.observe_with_cloak(EVENT_OBJECT_SHOW, 5, owner, true, false));
+        assert!(pending.observe_with_cloak(EVENT_SYSTEM_FOREGROUND, 5, owner, false, false));
+        assert!(!pending.observe_with_cloak(EVENT_SYSTEM_FOREGROUND, 5, owner, false, false));
+
+        // Win11 WinUI 3 / UWP startup: CREATE (DWM_CLOAKED_APP) -> SHOW (still cloaked) -> UNCLOAKED (managed).
+        assert!(!pending.observe_with_cloak(EVENT_OBJECT_CREATE, 6, owner, true, true));
+        assert!(!pending.observe_with_cloak(EVENT_OBJECT_SHOW, 6, owner, true, true));
+        assert!(pending.observe_with_cloak(EVENT_OBJECT_UNCLOAKED, 6, owner, false, false));
+        assert!(!pending.observe_with_cloak(EVENT_OBJECT_UNCLOAKED, 6, owner, false, false));
     }
 
     #[test]
