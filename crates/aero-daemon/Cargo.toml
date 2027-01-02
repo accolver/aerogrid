@@ -40,6 +40,7 @@ toml_edit.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+resvg = { version = "0.45.1", default-features = false }
 aero-backend-linux-wayland.workspace = true
 aero-backend-linux-x11.workspace = true
 zbus.workspace = true

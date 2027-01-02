@@ -102,6 +102,11 @@ pub fn resolve_app_icon(app_id: &str, size: u32) -> Option<AppIcon> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn desktop_app_name(id: &str) -> Option<String> {
+    linux_icons::desktop_field(id, &linux_icons::xdg_data_dirs(), "Name")
+}
+
 #[cfg(any(target_os = "linux", test))]
 mod linux_icons {
     use super::{MAX_APP_ICON_PNG_SIDE, validate_png_dimensions};
@@ -120,7 +125,12 @@ mod linux_icons {
             && !app_id.chars().any(char::is_control)
     }
 
+    #[cfg(test)]
     pub(super) fn parse_desktop_icon(contents: &str) -> Option<String> {
+        parse_field(contents, "Icon")
+    }
+
+    fn parse_field(contents: &str, field: &str) -> Option<String> {
         let mut in_entry = false;
         for raw_line in contents
             .strip_prefix('\u{feff}')
@@ -142,7 +152,7 @@ mod linux_icons {
                 continue;
             }
             if let Some((key, value)) = line.split_once('=')
-                && key.trim() == "Icon"
+                && key.trim() == field
             {
                 let icon = value.trim();
                 if !icon.is_empty() && !icon.chars().any(char::is_control) {
@@ -228,7 +238,7 @@ mod linux_icons {
     }
 
     #[cfg(target_os = "linux")]
-    fn xdg_data_dirs() -> Vec<PathBuf> {
+    pub(super) fn xdg_data_dirs() -> Vec<PathBuf> {
         xdg_data_dirs_from(
             std::env::var_os("XDG_DATA_HOME"),
             std::env::var_os("HOME"),
@@ -236,9 +246,11 @@ mod linux_icons {
         )
     }
 
-    pub(super) fn resolve_icon_in_dirs(app_id: &str, data_dirs: &[PathBuf]) -> Option<Vec<u8>> {
-        const SIZES: &[&str] = &["64x64", "128x128", "48x48", "256x256", "32x32"];
-
+    pub(super) fn desktop_field(
+        app_id: &str,
+        data_dirs: &[PathBuf],
+        field: &str,
+    ) -> Option<String> {
         if !valid_app_id(app_id) {
             return None;
         }
@@ -249,21 +261,58 @@ mod linux_icons {
             candidates.push(format!("{lower}.desktop"));
         }
 
-        let mut icon_key = None;
-        'search: for dir in data_dirs {
+        for dir in data_dirs {
             let apps_dir = dir.join("applications");
             for file_name in &candidates {
                 let path = apps_dir.join(file_name);
                 if let Some(raw) = read_regular_file_capped(&path, MAX_DESKTOP_BYTES)
                     && let Ok(text) = String::from_utf8(raw)
-                    && let Some(found) = parse_desktop_icon(&text)
+                    && let Some(found) = parse_field(&text, field)
                 {
-                    icon_key = Some(found);
-                    break 'search;
+                    return Some(found);
                 }
             }
         }
-        let icon = icon_key.unwrap_or_else(|| stem.to_owned());
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn render_svg(path: &Path) -> Option<Vec<u8>> {
+        use resvg::{tiny_skia, usvg};
+        let bytes = read_regular_file_capped(path, MAX_PNG_BYTES)?;
+        // Parse plain XML only, with no external files or embedded images.
+        let mut options = usvg::Options::default();
+        options.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
+        options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+        let tree = usvg::Tree::from_str(std::str::from_utf8(&bytes).ok()?, &options).ok()?;
+        let size = tree.size();
+        let scale = 64.0 / size.width().max(size.height());
+        let mut pixmap = tiny_skia::Pixmap::new(64, 64)?;
+        let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(
+            (64.0 - size.width() * scale) / 2.0,
+            (64.0 - size.height() * scale) / 2.0,
+        );
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        pixmap.encode_png().ok()
+    }
+
+    pub(super) fn resolve_icon_in_dirs(app_id: &str, data_dirs: &[PathBuf]) -> Option<Vec<u8>> {
+        const SIZES: &[&str] = &[
+            "64x64",
+            "128x128",
+            "48x48",
+            "256x256",
+            "32x32",
+            "512x512",
+            "1024x1024",
+            "24x24",
+            "16x16",
+        ];
+        if !valid_app_id(app_id) {
+            return None;
+        }
+        let stem = app_id.strip_suffix(".desktop").unwrap_or(app_id);
+        let icon = desktop_field(app_id, data_dirs, "Icon").unwrap_or_else(|| stem.to_owned());
         let icon_path = Path::new(&icon);
         if icon_path.is_absolute() {
             let has_parent_dir = icon_path
@@ -280,8 +329,11 @@ mod linux_icons {
         if !valid_app_id(&icon) {
             return None;
         }
-        let icon_stem = icon.strip_suffix(".png").unwrap_or(&icon);
-        let file_name = format!("{icon_stem}.png");
+        let base = icon
+            .strip_suffix(".png")
+            .or_else(|| icon.strip_suffix(".svg"))
+            .unwrap_or(&icon);
+        let file_name = format!("{base}.png");
         for dir in data_dirs {
             for sz in SIZES {
                 let path = dir
@@ -290,6 +342,19 @@ mod linux_icons {
                     .join("apps")
                     .join(&file_name);
                 if let Some(png) = load_valid_png(&path) {
+                    return Some(png);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            for folder in [
+                "hicolor/scalable/apps",
+                "breeze/apps/64",
+                "breeze/apps/48",
+                "Adwaita/scalable/apps",
+            ] {
+                if let Some(png) =
+                    render_svg(&dir.join("icons").join(folder).join(format!("{base}.svg")))
+                {
                     return Some(png);
                 }
             }
@@ -679,6 +744,28 @@ mod icon_tests {
         .unwrap_or_else(|e| panic!("write desktop: {e}"));
         let png = minimal_png_header(64, 64);
         fs::write(icons.join("demo-icon.png"), &png).unwrap_or_else(|e| panic!("write png: {e}"));
+        #[cfg(target_os = "linux")]
+        {
+            let roots = &[dir.path().to_owned()];
+            assert_eq!(
+                super::linux_icons::desktop_field("com.example.Demo", roots, "Name").as_deref(),
+                Some("Demo")
+            );
+            for folder in ["hicolor/scalable/apps", "breeze/apps/48"] {
+                let folder = dir.path().join("icons").join(folder);
+                fs::create_dir_all(&folder).unwrap_or_else(|e| panic!("mkdir theme: {e}"));
+                let path = folder.join("terminal.svg");
+                fs::write(&path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32"/></svg>"#).unwrap_or_else(|e| panic!("write SVG: {e}"));
+                let bytes = resolve_icon_in_dirs("terminal", roots)
+                    .unwrap_or_else(|| panic!("missing theme SVG"));
+                assert_eq!(validate_png_dimensions(&bytes, 64), Some((64, 64)));
+                fs::remove_file(path).unwrap_or_else(|e| panic!("remove SVG: {e}"));
+            }
+            let large = dir.path().join("icons/hicolor/512x512/apps");
+            fs::create_dir_all(&large).unwrap_or_else(|e| panic!("mkdir large: {e}"));
+            fs::write(large.join("large.png"), &png).unwrap_or_else(|e| panic!("write large: {e}"));
+            assert_eq!(resolve_icon_in_dirs("large", roots), Some(png.clone()));
+        }
         assert_eq!(
             resolve_icon_in_dirs("com.example.Demo", &[dir.path().to_path_buf()]),
             Some(png.clone())

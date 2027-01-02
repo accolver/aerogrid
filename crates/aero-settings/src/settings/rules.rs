@@ -143,7 +143,7 @@ impl Rules {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Draft {
     id: String,
     rule: Rule,
@@ -281,8 +281,27 @@ fn app_display_name<'a>(apps: &'a [AppInfo], id: &str) -> Cow<'a, str> {
     apps.iter()
         .find(|a| a.id == id)
         .map(|a| a.name.trim())
-        .filter(|name| !name.is_empty())
+        .filter(|name| !name.is_empty() && *name != id)
         .map_or_else(|| Cow::Owned(fallback_app_name(id)), Cow::Borrowed)
+}
+
+fn rule_name<'a>(ctx: &egui::Context, apps: &'a [AppInfo], id: &str) -> Cow<'a, str> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = ctx;
+    #[cfg(target_os = "linux")]
+    {
+        let key = egui::Id::new(("desktop-name", id));
+        let cached = ctx.data(|data| data.get_temp::<Option<String>>(key));
+        let name = cached.unwrap_or_else(|| {
+            let name = aero_daemon::desktop::desktop_app_name(id).filter(|name| name != id);
+            ctx.data_mut(|data| data.insert_temp(key, name.clone()));
+            name
+        });
+        if let Some(name) = name {
+            return Cow::Owned(name);
+        }
+    }
+    app_display_name(apps, id)
 }
 
 impl View<'_> {
@@ -302,7 +321,7 @@ impl View<'_> {
         id: &str,
         icons: &mut HashMap<String, Option<egui::TextureHandle>>,
     ) {
-        let name = app_display_name(&self.snapshot.apps, id);
+        let name = rule_name(ui.ctx(), &self.snapshot.apps, id);
         let name = name.as_ref();
         let width = ui.available_width();
         ui.horizontal(|ui| {
@@ -427,11 +446,7 @@ impl View<'_> {
                         ui.weak("No running apps");
                     }
                     for app in &self.snapshot.apps {
-                        let display = if app.name.trim().is_empty() {
-                            Cow::Owned(fallback_app_name(&app.id))
-                        } else {
-                            Cow::Borrowed(app.name.trim())
-                        };
+                        let display = rule_name(ui.ctx(), std::slice::from_ref(app), &app.id);
                         if ui
                             .selectable_label(
                                 draft.id == app.id,
@@ -580,13 +595,7 @@ impl View<'_> {
                         )
                         .clicked()
                 {
-                    *adding = Some(Draft {
-                        id: String::new(),
-                        rule: Rule {
-                            floating: true,
-                            workspace: None,
-                        },
-                    });
+                    *adding = Some(Draft::default());
                 }
             });
         });
@@ -840,6 +849,29 @@ run = 'layout floating'
         assert!(cached_app_icon(&mut cache, &ctx, "overflow.app").is_none());
         assert_eq!(cache.len(), MAX_CACHED_ICONS);
         assert!(!cache.contains_key("overflow.app"));
+    }
+
+    #[test]
+    fn placeholder_name_does_not_hide_app_id() {
+        let id = "com.discordapp.Discord";
+        let apps = [AppInfo {
+            id: id.into(),
+            name: id.into(),
+        }];
+        assert_eq!(app_display_name(&apps, id), "Discord");
+    }
+
+    #[test]
+    fn new_draft_and_tray_selection_start_tiled() {
+        assert!(!Draft::default().rule.floating);
+        assert!(
+            !effective(
+                &DocumentMut::new(),
+                aero_config::TargetProfile::LinuxX11,
+                "new.app"
+            )
+            .floating
+        );
     }
 
     #[test]
