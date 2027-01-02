@@ -87,8 +87,16 @@ Both Wayland menus put occupied workspaces first and collect empty ones under **
 ```bash
 git clone https://github.com/accolver/aerogrid.git
 cd aerogrid
-cargo build --release --bin aerogrid-daemon --bin aerogrid
+cargo build --locked --release --bin aerogrid-daemon --bin aerogrid
 ```
+
+On Linux, also build the settings editor and recovery watchdog:
+
+```bash
+cargo build --locked --release --bin aerogrid-settings --bin aerogrid-watchdog
+```
+
+The binaries are in `target/release/`. Building does not install a desktop bridge or start a service.
 
 ---
 

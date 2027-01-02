@@ -4,6 +4,25 @@ Release status: **blocked**. See [Linux release gates](LINUX_TODO.md).
 All local desktops below are disposable. Never use these commands to replace
 an active user's WM. No physical display or session settings were changed.
 
+## Local Linux checks (2027-01-01)
+
+Candidate `a104b1a` (x86-64 Linux, Rust 1.101.0). These are local results, not a release sign-off. Use a private runtime directory and Xvfb on PATH. Do not run desktop recovery tests against a working login.
+
+- `cargo test --locked --workspace --all-targets` passed 936 tests with one ignored blocked-reload helper. Repeating with `--all-features` produced the same counts. All-feature doctests, `cargo fmt --all -- --check` and strict workspace Clippy (`--all-targets -- -D warnings`, with and without `--all-features`) passed.
+- `cargo xtask verify-deps`, `cargo xtask diff-oracle --rust-only`, `cargo machete` and built-in `cargo xtask security` passed. cargo-deny, cargo-audit, Opengrep/Semgrep, Gitleaks and Zizmor were unavailable locally. The four release binaries built with `--locked`. `readelf -d` found no forbidden daemon libraries.
+- `bash tests/e2e/linux-wayland/run-headless-wayland-e2e.sh` passed, including 19 private D-Bus tests. ESLint, shexli and qmllint were unavailable. `python3 -B tests/e2e/test_gnome_failure.py` passed 14 tests.
+- [X11 loaded run](tests/e2e/linux-x11/LOADED.md), 50 windows: idle-host CLI p95 was 0.985/1.002 ms for workspaces 2/1. Instrumented p95 was 0.554/0.564 ms. Worst Brain/WAL p99 was 71.033/58.269 µs. Both runs restored all windows. Earlier runs during compilation exceeded 5 ms (12.534–23.543 ms). Schedule timing separately from builds. These results do not establish Wayland or physical hotkey latency.
+
+### Isolated package and desktop checks at `a104b1a`
+
+- Rootless Podman built the Debian, Fedora and Arch packages from `git archive` using the pinned tool images in `tests/e2e/linux-package/Containerfile` (Fedora registry qualified, digest unchanged). After vendoring, `tests/e2e/linux-package/build.sh` ran offline. All three packages passed 13 payload checks each and SHA-256 verification. These are unsigned development artifacts, not upgrade or login tests.
+
+- GNOME 48.8 passed immediate (20/20) and delayed (21/21) WAL collision scenarios including SIGKILL restoration. The hosted failure lost the error cause when formatting the menu label. The native trace showed both windows re-hidden. Recovery deadlines did not change.
+- KWin passed 103 checks across six runs. KWin 6.8.4 passed GTK lifecycle, replacement crash recovery, priority reversal and occupied-output recovery at equal and mixed scales. KWin 6.6.4 / Qt 6.10.2 passed 35 PyQt6 checks. Stale-session unit tests passed without changing recovery behavior.
+- Firefox 151 and Chromium 148 passed X11 tab merging, remapping and recovery. VSCodium 1.143.17232 opened a new editor and restored windows with 512 MiB shared memory. During development, both 63 MiB controls timed out after remapping. See [X11 fixture setup](tests/e2e/linux-x11/browser.md).
+
+Still required: [release gates](LINUX_TODO.md), including 24-hour endurance per backend, physical input, monitor removal, login/lock/wake and package lifecycle tests. Use [manual sessions B–D](MANUAL_VALIDATION.md) in disposable accounts.
+
 ## Linux recovery and performance evidence (2026-12-20)
 
 These revisions are separate candidates. No single build has passed every
