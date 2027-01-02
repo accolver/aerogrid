@@ -619,6 +619,10 @@ fn custom_rules_open_the_current_draft_on_every_profile() -> Result<()> {
             }
         };
         render(&mut editor, vec![]);
+        let hidden = render(&mut editor, vec![]);
+        assert!(!hidden.iter().any(|(t, _)| t == "Open configuration file"));
+        editor.rules.enable_complex_editor();
+        render(&mut editor, vec![]);
         let empty = render(&mut editor, vec![]);
         let Some((_, open)) = empty.iter().find(|(t, _)| t == "Open configuration file") else {
             panic!("missing configuration button");

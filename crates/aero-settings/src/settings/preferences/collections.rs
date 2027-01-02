@@ -48,7 +48,7 @@ fn kv_text_input(ui: &mut egui::Ui, width: f32, text: &mut String, hint: &str) -
     )
 }
 
-pub(super) fn escape_regex_literal(s: &str) -> String {
+pub(in crate::settings) fn escape_regex_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         if matches!(

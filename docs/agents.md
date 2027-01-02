@@ -148,6 +148,18 @@ aerogrid agent validate < "$work/proposal.toml"
 aerogrid agent --allow-config-write apply "$(jq -r .revision "$work/source.json")" < "$work/proposal.toml"
 ```
 
+## App rules
+
+Use `aerogrid list-windows --all --json` or call `aerogrid_list_windows` with
+`{"args":["--all","--json"]}` to find an active window. Window titles can be private.
+For closed apps, inspect the saved TOML with `aerogrid_config_read` instead.
+Use the revision-checked `aerogrid_config_edit` workflow above for app defaults
+(`[app-launch]`), exact titles (`[window-launch]`) and literal title matches
+(`[[on-window-detected]]`). Preview the diff and confirm the intended rule before
+removing it. Preserve unrelated callbacks and their order. Read the config back
+and open a new matching window to verify placement. The Settings confirmation
+and hover feedback are local UI, not separate commands.
+
 ## Troubleshooting and verification
 
 - For connection errors, run `aerogrid list-monitors --json` as the same

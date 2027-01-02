@@ -1,5 +1,6 @@
 mod catalog;
 mod collections;
+pub(super) use collections::escape_regex_literal;
 mod illustrations;
 
 use super::design;

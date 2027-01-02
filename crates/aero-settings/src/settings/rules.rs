@@ -1,6 +1,9 @@
 //! Launch preferences for the settings page and the focused tray editor.
+mod browser;
 mod custom;
 mod running;
+mod saved;
+mod title_rule;
 mod windows;
 
 use aero_config::WindowLaunchRule;
@@ -20,7 +23,7 @@ pub(super) use config::callback_workspaces;
 use config::{Rule, active_scope, effective, ids, label, write};
 
 pub(super) fn count(doc: &DocumentMut) -> usize {
-    ids(doc).len() + storage::count(doc)
+    ids(doc).len() + storage::count(doc) + title_rule::saved_titles(doc).len()
 }
 
 const MAX_CACHED_ICONS: usize = 128;
@@ -41,12 +44,15 @@ fn running_apps_menu_height(ctx: &egui::Context) -> f32 {
 #[derive(Default)]
 pub(super) struct Rules {
     adding: Option<Draft>,
+    browser: browser::Browser,
     window: Option<windows::Draft>,
     refresh: running::Refresh,
     highlighted: Option<String>,
     scroll_to_highlighted: bool,
     invalid_table: bool,
-    show_guide: bool,
+    // None hides the legacy complex editor; Some tracks its guide visibility.
+    show_guide: Option<bool>,
+    deletion: Option<saved::Confirmation>,
     icons: HashMap<String, Option<egui::TextureHandle>>,
 }
 
@@ -61,7 +67,8 @@ impl std::fmt::Debug for Rules {
             .field("invalid_table", &self.invalid_table)
             .field("show_guide", &self.show_guide)
             .field("cached_icons", &self.icons.len())
-            .finish()
+            // Window titles and search text may contain private data.
+            .finish_non_exhaustive()
     }
 }
 
@@ -334,7 +341,16 @@ impl View<'_> {
         id: &str,
         icons: &mut HashMap<String, Option<egui::TextureHandle>>,
     ) {
-        let name = rule_name(ui.ctx(), &self.snapshot.apps, id);
+        Self::app_identity(ui, &self.snapshot.apps, id, icons);
+    }
+
+    fn app_identity(
+        ui: &mut egui::Ui,
+        apps: &[AppInfo],
+        id: &str,
+        icons: &mut HashMap<String, Option<egui::TextureHandle>>,
+    ) {
+        let name = rule_name(ui.ctx(), apps, id);
         let name = name.as_ref();
         let width = ui.available_width();
         ui.horizontal(|ui| {
@@ -730,7 +746,14 @@ fn remove_button(ui: &mut egui::Ui, id: &str) -> bool {
 }
 
 impl Rules {
+    #[cfg(test)]
+    pub(super) fn enable_complex_editor(&mut self) {
+        self.show_guide = Some(false);
+    }
+
     pub(super) fn reset_apps(&mut self) {
+        self.browser.close();
+        self.deletion = None;
         self.refresh.invalidate();
         self.window = None;
     }
@@ -743,7 +766,7 @@ impl Rules {
         live: bool,
         merge_defaults: bool,
     ) -> bool {
-        if live && self.scroll_to_highlighted && !self.refresh.is_pending() {
+        if live && self.browser.manage && self.scroll_to_highlighted && !self.refresh.is_pending() {
             self.refresh.request();
         }
         self.refresh.poll(&mut snapshot.apps);
@@ -761,8 +784,19 @@ impl Rules {
             window: &mut self.window,
         };
         view.discard_stale_window_draft();
-        let (edit, open_config) = ui
+        let (edit, add_window, open_config) = ui
             .push_id("rules", |ui| {
+                ui.set_max_width(ui.available_width().min(720.0));
+                if live && !self.browser.manage {
+                    let add = self.browser.show(ui, &view);
+                    if let Some(request) = view.saved_rules(ui, &mut self.icons) {
+                        self.deletion = Some(request);
+                    }
+                    return (None, add, false);
+                }
+                if live && ui.button("←  Back to running windows").clicked() {
+                    self.browser.manage = false;
+                }
                 let edit = view.page(
                     ui,
                     &mut self.adding,
@@ -770,11 +804,32 @@ impl Rules {
                     &mut self.scroll_to_highlighted,
                     &mut self.icons,
                 );
-                (edit, view.custom_rules(ui, &mut self.show_guide))
+                (
+                    edit,
+                    false,
+                    self.show_guide
+                        .as_mut()
+                        .is_some_and(|guide| view.custom_rules(ui, guide)),
+                )
             })
             .inner;
-        if let Some(edit) = edit {
+        if add_window {
+            self.browser.save(doc, snapshot.profile);
+        } else if let Some(edit) = edit {
             self.invalid_table = match edit {
+                Edit::App(id, rule)
+                    if rule == Rule::default() && ids(doc).contains(&id.as_str()) =>
+                {
+                    self.deletion = Some(saved::Confirmation::new(saved::Target::App(id), doc));
+                    false
+                }
+                Edit::Window(id, title, None) => {
+                    self.deletion = Some(saved::Confirmation::new(
+                        saved::Target::Exact(id, title),
+                        doc,
+                    ));
+                    false
+                }
                 Edit::App(id, rule) => {
                     id.trim().is_empty()
                         || id.chars().any(char::is_control)
@@ -784,6 +839,15 @@ impl Rules {
                     storage::write(doc, &id, &title, rule.as_ref()).is_none()
                 }
             };
+        }
+        if let Some(choice) = self
+            .deletion
+            .as_ref()
+            .and_then(|request| request.show(ui.ctx(), &snapshot.apps, &mut self.icons))
+            && let Some(request) = self.deletion.take()
+            && choice
+        {
+            self.invalid_table = !request.apply(doc);
         }
         if self.invalid_table {
             ui.colored_label(
@@ -819,7 +883,8 @@ if.window-title-regex-substring = 'Meet'
 run = 'layout floating'
 "
         .parse()?;
-        assert_eq!(count(&doc), 2);
+        assert_eq!(ids(&doc).len(), 2);
+        assert_eq!(count(&doc), 3, "Meet is a separate literal title rule");
         Ok(())
     }
 
@@ -870,16 +935,21 @@ layout = 'default'"
                 )
             };
             let _ = render(vec![]);
-            let pos = render(vec![])
-                .shapes
-                .iter()
-                .find_map(|c| match &c.shape {
-                    egui::Shape::Text(t) if t.galley.text() == text => {
-                        Some(t.pos + t.galley.rect.center().to_vec2())
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("missing {text}"));
+            let output = render(vec![]);
+            // Target the foreground dialog or exact-title picker over the app picker.
+            let mut shapes = output.shapes.iter();
+            let find = |c: &egui::epaint::ClippedShape| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            };
+            let pos = if text == "Cancel" {
+                shapes.rev().find_map(find)
+            } else {
+                shapes.find_map(find)
+            }
+            .unwrap_or_else(|| panic!("missing {text}"));
             let button = |pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -940,6 +1010,41 @@ layout = 'tiling'"
     }
 
     #[test]
+    fn saved_rules_confirm_before_deleting_and_reject_changed_configs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut doc:DocumentMut = "[app-launch.closed]\nworkspace='M'\n[[on-window-detected]]\nif.window-title-regex-substring='other.*'\nrun='close'\n".parse()?;
+        title_rule::write_title(
+            &mut doc,
+            aero_config::TargetProfile::LinuxKde,
+            "steam",
+            title_rule::Match::Contains,
+            "Friends",
+            &Rule {
+                floating: true,
+                workspace: None,
+            },
+        )?;
+        let mut click = panel(Rules::default(), true);
+        let before = doc.to_string();
+        click(&mut doc, "Delete");
+        click(&mut doc, "Cancel");
+        assert_eq!(doc.to_string(), before);
+        click(&mut doc, "Delete");
+        doc["app-launch"]["closed"]["workspace"] = toml_edit::value("C");
+        click(&mut doc, "Delete rule");
+        assert_eq!(count(&doc), 2);
+        click(&mut doc, "Delete");
+        click(&mut doc, "Delete rule");
+        assert_eq!(count(&doc), 1);
+        assert_eq!(title_rule::saved_titles(&doc).len(), 1);
+        click(&mut doc, "Delete");
+        click(&mut doc, "Delete rule");
+        assert_eq!(count(&doc), 0);
+        assert!(doc.to_string().contains("other.*"));
+        Ok(())
+    }
+
+    #[test]
     fn saved_title_only_app_can_be_edited_and_removed_offline()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut doc: DocumentMut = r"config-version = 2
@@ -964,6 +1069,10 @@ workspace = 'M'"
         click(&mut doc, "Default");
         click(&mut doc, "M");
         click(&mut doc, "Current workspace");
+        click(&mut doc, "Remove window rule");
+        assert_eq!(count(&doc), 1, "removal requires confirmation");
+        click(&mut doc, "Cancel");
+        assert_eq!(count(&doc), 1);
         click(&mut doc, "Save window rule");
         assert_eq!(
             doc["window-launch"]["steam"]["Friends List"]["layout"].as_str(),
@@ -976,6 +1085,7 @@ workspace = 'M'"
         );
         click(&mut doc, "Friends List");
         click(&mut doc, "Remove window rule");
+        click(&mut doc, "Delete rule");
         assert_eq!(count(&doc), 0);
         Ok(())
     }

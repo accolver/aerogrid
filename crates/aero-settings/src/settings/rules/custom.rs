@@ -1,4 +1,4 @@
-//! Read-only summaries. The full TOML editor remains the only custom-rule writer.
+//! Window rule creation and summaries. Use Edit TOML for arbitrary callbacks.
 use super::{View, config, design};
 use eframe::egui;
 use toml_edit::{Item, TableLike};
@@ -99,8 +99,11 @@ impl View<'_> {
         let rules = &self.callbacks.custom;
         let muted = design::muted(ui);
         ui.add_space(18.0);
+        if self.refresh.is_some() && rules.is_empty() {
+            return false;
+        }
         ui.horizontal(|ui| {
-            ui.label(design::bold("Custom rules", 14.0));
+            ui.label(design::bold("Saved custom rules", 14.0));
             if !rules.is_empty() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let noun = if rules.len() == 1 { "rule" } else { "rules" };

@@ -141,17 +141,28 @@ With no daemon running, the offline editor saves to disk.
   an existing binding, and edits its commands.
 - **Layout & gaps** separates where new windows join a workspace from the
   starting layout for new workspaces, and configures unified Inner and Outer gaps.
-- In **App rules**, choose a running app or enter an app ID to set
+- In **App rules → Manage defaults**, choose a running app or enter an app ID to set
   **Start floating** and **Open on**. Simple
   `if.app-id`-only `[[on-window-detected]]` rules appear here automatically;
   App rules override them and replace or remove them on edit. These can be
   combined and apply to future eligible windows, before custom window-detection
   callbacks. Launching a routed app switches to its destination; additional
-  windows do not trigger that switch. **Custom rules** shows window conditions,
-  actions, and platform filters. Select **View documentation** for an example
-  or open the configuration in **Edit TOML** to change the rules.
+  windows do not trigger that switch.
+- Open **App rules** to see running windows under **Active windows**. Search by title
+  or app on the left. The list refreshes every second while visible. It shows
+  windows, not background processes. Selecting an app loads its saved workspace
+  and **Floating** setting on the right. Use **Update rule** to change an existing
+  default. Refreshing the list won't discard edits. With **Match Title**
+  off, the rule applies to the entire app. Turn it on to match a literal title
+  with **Contains**, **Equals** or **Starts with**. These comparisons ignore case.
+  Selecting a different window clears the checkbox, even within the same app.
+  **Add rule** adds the rule to your draft. Review the title text before saving:
+  it becomes part of your config. Earlier callbacks can stop a later match.
+- **Saved rules** below the window selector lists app defaults and title matches,
+  even for closed apps. Choose **Delete** and confirm **Delete rule** to remove
+  one. Use **Edit TOML** for more complex callbacks, which stay hidden here.
 
-For different windows of one app, select the app in **App rules** and choose a window title. For example, to keep Steam tiled but open its Friends List floating on workspace `S`:
+For case-sensitive, exact launch titles, select the app in **App rules → Manage defaults** and choose a window title. For example, to keep Steam tiled but open its Friends List floating on workspace `S`:
 
 ```toml
 [window-launch.steam."Friends List"]

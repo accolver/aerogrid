@@ -526,6 +526,9 @@ impl Settings {
         if page == "Edit TOML" {
             self.raw = Some(self.doc.to_string());
         }
+        if page != "App rules" {
+            self.rules.reset_apps();
+        }
         if page != "Shortcuts" {
             self.shortcuts.stop_recording();
         }

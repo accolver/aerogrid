@@ -146,7 +146,9 @@ impl View<'_> {
                 return Some(Edit::Window(draft.id, draft.title, Some(draft.rule)));
             }
             if draft.original.is_some() && ui.button("Remove window rule").clicked() {
-                return Some(Edit::Window(draft.id, draft.title, None));
+                let remove = Edit::Window(draft.id.clone(), draft.title.clone(), None);
+                *self.window = Some(draft);
+                return Some(remove);
             }
             if !ui.button("Cancel").clicked() {
                 *self.window = Some(draft);
