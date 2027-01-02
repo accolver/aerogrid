@@ -626,6 +626,15 @@ rules:
       - pattern-regex: '(?s)\bfn\s+(?:activate|event)\s*\([^{}]*\{.*?\bself\.event_sink\b'
       - pattern-not-regex: '(?s)\bfn\s+(?:activate|event)\s*\([^{}]*\{(?:(?!self\.event_sink).)*?\bauthorize_plasma\([^;]+\)\.await\?;.*?\bself\.event_sink\b'
 
+  - id: aerospace.rust.kglobalaccel-owner-sender
+    languages: [rust]
+    severity: ERROR
+    message: Require the D-Bus daemon sender before accepting NameOwnerChanged on the raw stream.
+    paths:
+      include:
+        - "crates/aero-backend-linux-wayland/src/kglobalaccel.rs"
+    pattern-regex: '\bif\b(?![^;{}]*\bsender\s*==\s*Some\(\s*"org\.freedesktop\.DBus"\s*\))[^;{}]*\bmember\s*==\s*Some\(\s*"NameOwnerChanged"\s*\)'
+
   - id: aerospace.rust.kde-unsafe-kglobalaccel-flags
     languages: [rust]
     severity: ERROR

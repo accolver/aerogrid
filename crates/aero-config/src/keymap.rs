@@ -727,7 +727,7 @@ pub fn export_platform_keymap(mode: &str, config: &ModeConfig) -> CompiledKeymap
 pub(crate) fn export_profile_keymap(
     mode: &str,
     config: &ModeConfig,
-    macos: bool,
+    restrict_repeat: bool,
 ) -> CompiledKeymap {
     let mut bindings = Vec::with_capacity(config.bindings.len());
     for (idx, binding) in config.bindings.values().enumerate() {
@@ -745,7 +745,7 @@ pub(crate) fn export_profile_keymap(
             modifiers: binding.modifiers.to_platform_modifiers(),
             logical_key,
             ansi_physical_key: binding.ansi_physical_key.to_physical_key(),
-            repeatable: !macos || is_relative_resize(&binding.commands),
+            repeatable: !restrict_repeat || is_relative_resize(&binding.commands),
         });
     }
     CompiledKeymap {

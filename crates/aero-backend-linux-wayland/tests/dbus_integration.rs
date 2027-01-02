@@ -24,8 +24,8 @@ use aero_backend_linux_wayland::kde::{
 };
 use aero_backend_linux_wayland::keymap::KGLOBALACCEL_FLAGS_SET_PRESENT_NO_AUTOLOADING;
 use aero_backend_linux_wayland::kglobalaccel::{
-    KGLOBALACCEL_COMPONENT, KGLOBALACCEL_PATH, KGlobalAccelKeySeqList, cleanup_aerogrid_shortcuts,
-    register_mode_shortcuts, spawn_kglobalaccel_listener,
+    KGLOBALACCEL_COMPONENT, KGLOBALACCEL_PATH, KGlobalAccelActionMap, KGlobalAccelKeySeqList,
+    cleanup_aerogrid_shortcuts, register_mode_shortcuts, spawn_kglobalaccel_listener,
 };
 use aero_backend_linux_wayland::lock_watcher::{LockSource, LockStateEmitter, spawn_lock_watchers};
 use aero_backend_linux_wayland::protocol::{
@@ -2700,9 +2700,24 @@ async fn kde_bridge_poll_supersession_push_batch_and_kwin_scripting_recovery() {
 mod kga;
 use kga::{MockKGlobalAccelComponent, MockKGlobalAccelRoot, MockKgaState, serve_kglobalaccel};
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)]
 async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and_3step_cleanup() {
+    use aero_platform::CommandToken;
+    const PRESS: &str = "globalShortcutPressed";
+    const REPEAT: &str = "globalShortcutRepeated";
+    const RELEASE: &str = "globalShortcutReleased";
+    async fn signal(conn: &zbus::Connection, dest: Option<&str>, member: &str, action: &str) {
+        conn.emit_signal(
+            dest,
+            "/component/aerogrid",
+            "org.kde.kglobalaccel.Component",
+            member,
+            &(KGLOBALACCEL_COMPONENT, action, 123_i64),
+        )
+        .await
+        .unwrap();
+    }
     let bus = PrivateDbus::start().await;
     let service = "io.aerogrid.test.KGlobalAccel";
     let kga_state = Arc::new(Mutex::new(MockKgaState::default()));
@@ -2756,6 +2771,14 @@ async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and
             ansi_physical_key: PhysicalKey::J,
             repeatable: true,
         },
+        CompiledBinding {
+            id: 4,
+            raw_notation: "alt-k".to_owned(),
+            modifiers: KeyModifiers::ALT,
+            logical_key: LogicalKey("k".to_owned()),
+            ansi_physical_key: PhysicalKey::K,
+            repeatable: false,
+        },
     ];
 
     // 0. Assert exact D-Bus wire signature `a(ai)` matching real KDE Plasma 6 `kglobalacceld` (`R1-C1`)!
@@ -2765,15 +2788,16 @@ async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and
         .await
         .expect("register_mode_shortcuts");
 
-    // 1. Bare `j` refused with warning; `super-1` conflicted & unregistered -> 2 warnings total, 1 registered (`R1-L4`).
-    assert_eq!(report.registered, 1);
-    assert_eq!(report.action_to_binding.len(), 1);
+    // 1. Bare `j` refused with warning; `super-1` conflicted & unregistered -> 2 warnings total, 2 registered (`R1-L4`).
+    assert_eq!(report.registered, 2);
+    assert_eq!(report.action_to_binding.len(), 2);
     let action = format!(
         "_k_session:{}{}:mode-main-id-1",
         client_conn.server_guid(),
         client_conn.unique_name().unwrap()
     );
-    assert_eq!(report.action_to_binding.get(&action), Some(&1));
+    let barrier = action.replace("-id-1", "-id-4");
+    assert_eq!(report.action_to_binding[&action].binding_id, 1);
     assert_eq!(report.warnings.len(), 2, "warnings: {:?}", report.warnings);
     assert!(report.warnings.iter().any(|w| w.contains("bare key 'j'")));
     assert!(report.warnings.iter().any(|w| w.contains("conflicted")));
@@ -2781,7 +2805,7 @@ async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and
     // 2. EVERY `setShortcutKeys` call strictly passed `a(ai)` 4-int `[(combo, 0, 0, 0)]` AND flag `0x6`!
     {
         let st = kga_state.lock().unwrap();
-        assert_eq!(st.set_calls.len(), 2);
+        assert_eq!(st.set_calls.len(), 3);
         for (_, seqs, flags) in &st.set_calls {
             assert_eq!(*flags, KGLOBALACCEL_FLAGS_SET_PRESENT_NO_AUTOLOADING);
             assert_eq!(*flags, 0x6);
@@ -2793,77 +2817,161 @@ async fn kde_kglobalaccel_enforces_0x6_4int_arrays_conflict_detection_signal_and
 
     // 3. `globalShortcutPressed(s, s, i64)` signal fires ONLY when sent by `service`'s live owner;
     //    spoofed signals from an unrelated bus connection MUST be rejected (`R1-H2`)!
-    let action_map = Arc::new(Mutex::new(report.action_to_binding.clone()));
-    let fired = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let action_map = Arc::new(Mutex::new(KGlobalAccelActionMap::new(
+        "main".into(),
+        None,
+        report.action_to_binding,
+    )));
+    let fired = Arc::new(Mutex::new(Vec::new()));
     let fired_clone = Arc::clone(&fired);
+    let pause = Arc::new(Mutex::new(None::<std::sync::mpsc::Receiver<()>>));
+    let listener_pause = Arc::clone(&pause);
     let listener = spawn_kglobalaccel_listener(
         client_conn.clone(),
         service.to_owned(),
-        action_map,
+        Arc::clone(&action_map),
         Arc::new(move |ev| {
-            if let PlatformEvent::HotkeyTriggered { binding_id, .. } = ev {
-                fired_clone.lock().unwrap().push(binding_id);
+            if let PlatformEvent::HotkeyRepeat {
+                permit,
+                registration: None,
+                ..
+            } = &ev
+            {
+                assert!(permit.claim());
+                assert!(!permit.claim());
+            }
+            let paused = listener_pause.lock().unwrap().take();
+            fired_clone.lock().unwrap().push(ev);
+            if let Some(wait) = paused {
+                tokio::task::block_in_place(|| wait.recv_timeout(Duration::from_secs(5)).unwrap());
             }
         }),
         Arc::new(|| SimInstant(42)),
     );
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    let press = |binding_id| PlatformEvent::HotkeyTriggered {
+        binding_id,
+        at: SimInstant(42),
+    };
+    let drain_to_barrier = || async {
+        signal(&srv_conn, None, PRESS, &barrier).await;
+        wait_until(Duration::from_secs(2), || {
+            fired.lock().unwrap().last() == Some(&press(4))
+        })
+        .await;
+        std::mem::take(&mut *fired.lock().unwrap())
+    };
+    // Wait for the asynchronous subscription, then drain all readiness probes.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        while fired.lock().unwrap().is_empty() {
+            tick.tick().await;
+            signal(&srv_conn, None, PRESS, &action).await;
+        }
+    })
+    .await
+    .unwrap();
+    let probes = drain_to_barrier().await;
+    assert!(probes[..probes.len() - 1].iter().all(|ev| *ev == press(1)));
 
-    // Spoofer connection emits `globalShortcutPressed` -> MUST be ignored!
-    let spoofer_conn = bus.connect().await;
-    spoofer_conn
-        .object_server()
-        .at(
-            "/component/aerogrid",
-            MockKGlobalAccelComponent {
-                state: Arc::new(Mutex::new(MockKgaState::default())),
-            },
+    // Unicast bypasses bus match rules: both the sender and the authority
+    // announcing ownership changes must be checked in the listener itself.
+    let spoofer = bus.connect().await;
+    let dest = Some(client_conn.unique_name().unwrap().as_str());
+    signal(&srv_conn, None, PRESS, &action).await;
+    wait_until(Duration::from_secs(2), || !fired.lock().unwrap().is_empty()).await;
+    signal(&spoofer, dest, REPEAT, &action).await;
+    spoofer
+        .emit_signal(
+            dest,
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+            &(
+                service,
+                srv_conn.unique_name().unwrap().as_str(),
+                spoofer.unique_name().unwrap().as_str(),
+            ),
         )
         .await
         .unwrap();
-    let spoof_iface = spoofer_conn
-        .object_server()
-        .interface::<_, MockKGlobalAccelComponent>("/component/aerogrid")
+    signal(&spoofer, dest, REPEAT, &action).await;
+    signal(&spoofer, dest, PRESS, &action).await;
+    spoofer
+        .request_name("io.aerogrid.test.SpoofBarrier")
         .await
         .unwrap();
-    MockKGlobalAccelComponent::global_shortcut_pressed(
-        spoof_iface.signal_emitter(),
-        KGLOBALACCEL_COMPONENT,
-        &action,
-        111_i64,
-    )
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(
-        fired.lock().unwrap().is_empty(),
-        "spoofed globalShortcutPressed from non-owner connection MUST be ignored (`R1-H2`)"
+    for member in [REPEAT, REPEAT, RELEASE, REPEAT] {
+        signal(&srv_conn, None, member, &action).await;
+    }
+    let events = drain_to_barrier().await;
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert_eq!(events[0], press(1));
+    for event in &events[1..3] {
+        assert!(
+            matches!(event, PlatformEvent::HotkeyRepeat { binding_id: 1, mode, registration: None, at: SimInstant(42), .. } if mode == "main")
+        );
+    }
+    // One-shot holds never repeat; a replaced map cannot inherit the old hold,
+    // even if KDE reuses the exact same action name and it is still repeatable.
+    let (resume, wait) = std::sync::mpsc::sync_channel(1);
+    *pause.lock().unwrap() = Some(wait);
+    signal(&srv_conn, None, REPEAT, &barrier).await;
+    signal(&srv_conn, None, PRESS, &action).await;
+    wait_until(Duration::from_secs(2), || !fired.lock().unwrap().is_empty()).await;
+    // Queue both signals behind the paused listener, before the same connection
+    // receives the replacement's setShortcutKeys reply for this exact name.
+    for member in [PRESS, REPEAT] {
+        signal(&srv_conn, None, member, &action).await;
+    }
+    let updated = register_mode_shortcuts(&client_conn, service, "main", &bindings, false, false)
+        .await
+        .unwrap();
+    *action_map.lock().unwrap() = KGlobalAccelActionMap::new(
+        "main".into(),
+        Some(CommandToken(7)),
+        updated.action_to_binding,
     );
-
-    let iface_ref = srv_conn
-        .object_server()
-        .interface::<_, MockKGlobalAccelComponent>("/component/aerogrid")
-        .await
-        .unwrap();
-    MockKGlobalAccelComponent::global_shortcut_pressed(
-        iface_ref.signal_emitter(),
-        KGLOBALACCEL_COMPONENT,
-        &action,
-        987_654_321_i64,
-    )
-    .await
-    .unwrap();
+    resume.send(()).unwrap();
+    for member in [REPEAT, PRESS, REPEAT] {
+        signal(&srv_conn, None, member, &action).await;
+    }
+    let events = drain_to_barrier().await;
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert_eq!(events[0..2], [press(1), press(1)]);
+    assert!(
+        matches!(&events[2], PlatformEvent::HotkeyRepeat { binding_id: 1, mode, registration: Some(CommandToken(7)), at: SimInstant(42), .. } if mode == "main")
+    );
+    // Transfer the actual bus name mid-hold. The new owner cannot continue
+    // the old press, and a directed message from the previous owner is stale.
+    for member in [PRESS, REPEAT] {
+        signal(&srv_conn, None, member, &action).await;
+    }
+    wait_until(Duration::from_secs(2), || fired.lock().unwrap().len() == 2).await;
+    srv_conn.release_name(service).await.unwrap();
+    spoofer.request_name(service).await.unwrap();
+    signal(&srv_conn, dest, PRESS, &action).await;
+    signal(&spoofer, None, REPEAT, &action).await;
+    signal(&spoofer, None, PRESS, &barrier).await;
     wait_until(Duration::from_secs(2), || {
-        fired.lock().unwrap().as_slice() == [1]
+        fired.lock().unwrap().last() == Some(&press(4))
     })
     .await;
+    {
+        let events = fired.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(
+            matches!(&events[1], PlatformEvent::HotkeyRepeat { permit, .. } if !permit.claim())
+        );
+    }
     listener.abort();
+    spoofer.release_name(service).await.unwrap();
+    srv_conn.request_name(service).await.unwrap();
 
     // 4. 3-step cleanup unregisters remaining active action and calls `cleanUp()` (`R1-C2`).
     let removed = cleanup_aerogrid_shortcuts(&client_conn, service)
         .await
         .expect("cleanup");
-    assert_eq!(removed, 1);
+    assert_eq!(removed, 2);
     let st = kga_state.lock().unwrap();
     assert!(st.cleanup_calls >= 1);
     assert!(st.unregistered.len() >= 2);

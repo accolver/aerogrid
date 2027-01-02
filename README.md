@@ -161,8 +161,12 @@ preserving their derived `persistent-workspaces`.
 | Move window to workspace | `Alt + Shift + 1..9` or `A..Z` |
 | Previous workspace | `Alt + Tab` |
 | Resize focused window | `Alt + -` / `Alt + =` |
+| Decrease / increase inner gaps | `Alt + Shift + -` / `Alt + Shift + =` |
+| Decrease / increase outer gaps | `Ctrl + Alt + Shift + -` / `Ctrl + Alt + Shift + =` |
 | Toggle floating / tiling | `Alt + Shift + ;` then `F` |
 | Reload config | `Alt + Shift + ;` then `Esc` |
+
+On KDE Wayland, hold a resize or gap shortcut to keep adjusting it at KDE’s keyboard repeat rate. Release to stop. Only relative adjustments repeat, so `gaps outer +5` repeats but `gaps outer 10` runs once.
 
 Customize any shortcut, gap, or per-app rule in `~/.aerogrid.toml` (see the [full default config](./crates/aero-config/default-config.toml)).
 

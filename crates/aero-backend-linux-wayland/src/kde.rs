@@ -40,7 +40,8 @@ use crate::gnome::WaylandEventSink;
 use crate::kde_capabilities;
 use crate::keymap::{encode_kde_binding, mode_needs_modal_grab};
 use crate::kglobalaccel::{
-    KGLOBALACCEL_BUS_NAME, cleanup_aerogrid_shortcuts, register_mode_shortcuts, spawn_listener,
+    KGLOBALACCEL_BUS_NAME, KGlobalAccelActionMap, cleanup_aerogrid_shortcuts,
+    register_mode_shortcuts, spawn_listener,
 };
 use crate::lock_watcher::{LockStateEmitter, spawn_lock_watchers};
 use crate::protocol::{
@@ -175,6 +176,7 @@ struct KWinBridgeState {
     pending_rpcs: BTreeMap<u64, (CommandToken, Option<String>)>,
     pending_modal_bindings: Option<(CommandToken, Arc<CompiledKeymap>, u64)>,
     active_modal_token: Option<CommandToken>,
+    cached_bindings_token: Option<CommandToken>,
     modal_clear_gen: Option<u64>,
     pending_restore: BTreeMap<u64, PendingRestore>,
     last_hide: BTreeMap<PlatformWindowHandle, u64>,
@@ -382,7 +384,7 @@ struct KWinBridgeIface {
     kwin_bus_name: String,
     kglobalaccel_bus_name: String,
     state: Arc<Mutex<KWinBridgeState>>,
-    kga_action_map: Arc<Mutex<BTreeMap<String, u32>>>,
+    kga_action_map: Arc<Mutex<KGlobalAccelActionMap>>,
     kga_lock: Arc<AsyncMutex<()>>,
     kga_gen: Arc<AtomicU64>,
     event_sink: WaylandEventSink,
@@ -577,6 +579,7 @@ impl KWinBridgeIface {
                             // Snapshot capture closed the popup. Never grab bare keys
                             // again without a new request, even if the exit batch was lost.
                             g.cache.active_bindings = None;
+                            g.cached_bindings_token = None;
                             lost_modal_grab = true;
                         } else if needs_modal && rc.kde_modal_overlay {
                             g.enter_modal_overlay(0, &keymap);
@@ -584,8 +587,13 @@ impl KWinBridgeIface {
                             // Reserve before unlocking so terminal restore fences
                             // even a replay not yet handed to the executor.
                             let generation = self.kga_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                            kga_to_replay =
-                                Some((mode, keymap, rc.use_physical_preset, generation));
+                            kga_to_replay = Some((
+                                mode,
+                                keymap,
+                                g.cached_bindings_token,
+                                rc.use_physical_preset,
+                                generation,
+                            ));
                         }
                     }
                 }
@@ -645,7 +653,7 @@ impl KWinBridgeIface {
         if let Some(ev) = reconnect_event {
             (self.event_sink)(ev);
         }
-        if let Some((mode, keymap, use_physical, my_gen)) = kga_replay {
+        if let Some((mode, keymap, registration, use_physical, my_gen)) = kga_replay {
             let conn = self.dbus_conn.clone();
             let service = self.kglobalaccel_bus_name.clone();
             let action_map = Arc::clone(&self.kga_action_map);
@@ -668,7 +676,7 @@ impl KWinBridgeIface {
                     && let Ok(mut map) = action_map.lock()
                     && kga_gen.load(Ordering::Acquire) == my_gen
                 {
-                    *map = report.action_to_binding;
+                    *map = KGlobalAccelActionMap::new(mode, registration, report.action_to_binding);
                 }
             });
         }
@@ -789,7 +797,7 @@ impl KWinBridgeIface {
                 if let Ok(mut map) = action_map.lock()
                     && kga_gen.load(Ordering::Acquire) == my_gen
                 {
-                    map.clear();
+                    *map = KGlobalAccelActionMap::default();
                 }
                 let _ = cleanup_aerogrid_shortcuts(&conn, &service).await;
             });
@@ -862,7 +870,7 @@ pub struct KdeBackend {
     kwin_bus_name: String,
     kglobalaccel_bus_name: String,
     state: Arc<Mutex<KWinBridgeState>>,
-    kga_action_map: Arc<Mutex<BTreeMap<String, u32>>>,
+    kga_action_map: Arc<Mutex<KGlobalAccelActionMap>>,
     kga_lock: Arc<AsyncMutex<()>>,
     kga_gen: Arc<AtomicU64>,
     modal_overlay_enabled: Arc<AtomicBool>,
@@ -1000,6 +1008,7 @@ impl KdeBackend {
             pending_rpcs: BTreeMap::new(),
             pending_modal_bindings: None,
             active_modal_token: None,
+            cached_bindings_token: None,
             modal_clear_gen: None,
             pending_restore: BTreeMap::new(),
             last_hide: BTreeMap::new(),
@@ -1009,7 +1018,7 @@ impl KdeBackend {
             xwayland_handles: BTreeSet::new(),
             max_scale_ceil: 1,
         }));
-        let kga_action_map = Arc::new(Mutex::new(BTreeMap::new()));
+        let kga_action_map = Arc::new(Mutex::new(KGlobalAccelActionMap::default()));
         let kga_lock = Arc::new(AsyncMutex::new(()));
         let kga_gen = Arc::new(AtomicU64::new(0));
 
@@ -1186,10 +1195,11 @@ impl KdeBackend {
         g.bindings_closed = true;
         g.active_modal_token = None;
         g.cache.active_bindings = None;
+        g.cached_bindings_token = None;
         g.cache.runtime_config.wm_active = false;
         self.kga_gen.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut map) = self.kga_action_map.lock() {
-            map.clear();
+            *map = KGlobalAccelActionMap::default();
         }
     }
 
@@ -1396,6 +1406,7 @@ impl PlatformBackend for KdeBackend {
                 g.enter_modal_overlay(token.0, &keymap);
             } else {
                 g.cache.active_bindings = Some((mode.to_owned(), Arc::clone(&keymap)));
+                g.cached_bindings_token = Some(token);
                 g.push_command(KWinCommand::ExitModalOverlay);
             }
             (generation, use_physical, modal, superseded)
@@ -1446,7 +1457,9 @@ impl PlatformBackend for KdeBackend {
                     if let Ok(mut map) = action_map.lock()
                         && kga_gen.load(Ordering::Acquire) == my_gen
                     {
-                        *map = report.action_to_binding;
+                        let bindings = report.action_to_binding;
+                        *map =
+                            KGlobalAccelActionMap::new(mode_owned.clone(), Some(token), bindings);
                     }
                     Ok(RpcPayload::BindingsApplied {
                         mode: mode_owned,
@@ -2093,6 +2106,7 @@ fn reduce_kwin_event(
             if let Some((cmd_tok, Some(mode))) = g.pending_rpcs.remove(&token) {
                 let result = if ok {
                     g.cache.active_bindings = Some((mode.clone(), keymap));
+                    g.cached_bindings_token = Some(cmd_tok);
                     g.active_modal_token = Some(cmd_tok);
                     g.modal_clear_gen = Some(clear_gen);
                     Ok(RpcPayload::BindingsApplied {

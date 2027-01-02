@@ -173,7 +173,7 @@ floating = true
     }
 
     #[test]
-    fn mac_repeat_only_relative_resize() {
+    fn mac_and_kde_repeat_only_single_relative_resize_or_gap_steps() {
         let parsed = parse_config_str(
             r"
 config-version = 2
@@ -183,6 +183,11 @@ alt-b = 'resize height -7'
 alt-c = 'resize width 500'
 alt-d = 'close'
 alt-e = ['resize width +4', 'close']
+alt-f = 'gaps inner +5'
+alt-g = 'gaps outer -5'
+alt-h = 'gaps all 10'
+alt-i = 'gaps inner +0'
+alt-j = ['gaps inner +5', 'gaps outer -5']
 cmd-h = []
 ",
             &mac_opts(),
@@ -194,12 +199,15 @@ cmd-h = []
                 .iter()
                 .find(|m| m.mode == "main")
                 .unwrap_or_else(|| panic!("missing main mode"));
-            assert_eq!(map.bindings.len(), 6);
+            assert_eq!(map.bindings.len(), 11);
             for b in &map.bindings {
                 assert_eq!(
                     b.repeatable,
-                    profile != TargetProfile::MacOs
-                        || matches!(b.raw_notation.as_str(), "alt-a" | "alt-b"),
+                    !matches!(profile, TargetProfile::MacOs | TargetProfile::LinuxKde)
+                        || matches!(
+                            b.raw_notation.as_str(),
+                            "alt-a" | "alt-b" | "alt-f" | "alt-g"
+                        ),
                     "{profile:?} {}",
                     b.raw_notation
                 );

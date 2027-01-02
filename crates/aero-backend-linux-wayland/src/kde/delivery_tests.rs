@@ -3,7 +3,9 @@
 
 use super::support::PrivateDbus;
 use super::*;
-use crate::kglobalaccel::{KGLOBALACCEL_COMPONENT, KGLOBALACCEL_PATH, KGlobalAccelKeySeqList};
+use crate::kglobalaccel::{
+    KGLOBALACCEL_COMPONENT, KGLOBALACCEL_PATH, KGlobalAccelBinding, KGlobalAccelKeySeqList,
+};
 use crate::protocol::{KWinEventBatchRequest, KWinPollRequest};
 use aero_platform::{HideMethod, Rect};
 use serde_json::json;
@@ -175,7 +177,9 @@ async fn start_with_main(
         Arc::new(move |ev| {
             if matches!(
                 ev,
-                PlatformEvent::RpcResult { .. } | PlatformEvent::HotkeyTriggered { .. }
+                PlatformEvent::RpcResult { .. }
+                    | PlatformEvent::HotkeyTriggered { .. }
+                    | PlatformEvent::HotkeyRepeat { .. }
             ) {
                 tx.try_send(ev).unwrap();
             }
@@ -218,7 +222,7 @@ async fn terminal_restore_fences_live_shortcut_waiting_for_admission() {
     let (backend, proxy, mut events) = start_with_main(&bus).await;
     let first = poll(proxy.clone(), snapshot("script")).await;
     wait_for_replay(&state).await;
-    assert_eq!(backend.kga_action_map.lock().unwrap().len(), 1);
+    assert_eq!(backend.kga_action_map.lock().unwrap().bindings.len(), 1);
     let active = backend.state.lock().unwrap().cache.runtime_config;
     assert!(active.wm_active);
     let (resume, live) = park_live_update(&backend).await;
@@ -270,7 +274,7 @@ async fn terminal_restore_fences_live_shortcut_waiting_for_admission() {
             .active_bindings
             .is_none()
     );
-    assert_eq!(*backend.kga_action_map.lock().unwrap(), BTreeMap::new());
+    assert!(backend.kga_action_map.lock().unwrap().bindings.is_empty());
     let st = state.lock().unwrap();
     assert_eq!(st.set_calls.len(), 2);
     assert_eq!(st.registered_actions, Vec::<String>::new());
@@ -278,6 +282,20 @@ async fn terminal_restore_fences_live_shortcut_waiting_for_admission() {
 
 #[tokio::test]
 async fn live_shortcut_wins_over_snapshot_before_cache_admission() {
+    async fn hold(registrar: &Connection, action: &str) {
+        for member in ["globalShortcutPressed", "globalShortcutRepeated"] {
+            registrar
+                .emit_signal(
+                    None::<&str>,
+                    "/component/aerogrid",
+                    "org.kde.kglobalaccel.Component",
+                    member,
+                    &(KGLOBALACCEL_COMPONENT, action, 1_i64),
+                )
+                .await
+                .unwrap();
+        }
+    }
     let bus = PrivateDbus::start().await;
     let state = Arc::new(Mutex::new(kga::MockKgaState::default()));
     let registrar = kga::serve_kglobalaccel(&bus, state.clone()).await;
@@ -285,12 +303,37 @@ async fn live_shortcut_wins_over_snapshot_before_cache_admission() {
     let (resume, live) = park_live_update(&backend).await;
     assert!(!poll(proxy, snapshot("script")).await.superseded);
     wait_for_replay(&state).await;
+    // Wait for publication, not just setShortcutKeys: a replay must keep
+    // the original Brain token rather than becoming a startup registration.
+    drop(
+        tokio::time::timeout(LIMIT, backend.kga_lock.lock())
+            .await
+            .unwrap(),
+    );
+    let action = state.lock().unwrap().registered_actions[0].clone();
+    hold(&registrar, &action).await;
+    assert!(matches!(
+        tokio::time::timeout(LIMIT, events.recv()).await.unwrap(),
+        Some(PlatformEvent::HotkeyTriggered { binding_id: 1, .. })
+    ));
+    let Some(PlatformEvent::HotkeyRepeat {
+        binding_id: 1,
+        registration: Some(CommandToken(1)),
+        mode,
+        permit,
+        ..
+    }) = tokio::time::timeout(LIMIT, events.recv()).await.unwrap()
+    else {
+        panic!("missing replayed main repeat");
+    };
+    assert_eq!(mode, "main");
     resume.send(()).unwrap();
     live.await.unwrap();
     assert!(
         matches!(tokio::time::timeout(LIMIT, events.recv()).await.unwrap(),
         Some(PlatformEvent::RpcResult {token: CommandToken(3), result: Ok(RpcPayload::BindingsApplied { mode, warnings }), ..}) if mode == "resize" && warnings.is_empty())
     );
+    assert!(!permit.claim(), "replacement must cancel any queued repeat");
     let (old, new) = {
         let st = state.lock().unwrap();
         let old = st.set_calls[0].0.clone();
@@ -306,24 +349,15 @@ async fn live_shortcut_wins_over_snapshot_before_cache_admission() {
         assert_eq!(keys[0].0, [crate::keymap::QT_ALT_MODIFIER | 0x4a, 0, 0, 0]);
         (old, action.clone())
     };
-    let iface = registrar
-        .object_server()
-        .interface::<_, kga::MockKGlobalAccelComponent>("/component/aerogrid")
-        .await
-        .unwrap();
-    for action in [&old, &new] {
-        kga::MockKGlobalAccelComponent::global_shortcut_pressed(
-            iface.signal_emitter(),
-            KGLOBALACCEL_COMPONENT,
-            action,
-            1,
-        )
-        .await
-        .unwrap();
-    }
+    hold(&registrar, &old).await;
+    hold(&registrar, &new).await;
     assert!(matches!(
         tokio::time::timeout(LIMIT, events.recv()).await.unwrap(),
         Some(PlatformEvent::HotkeyTriggered { binding_id: 3, .. })
+    ));
+    assert!(matches!(
+        tokio::time::timeout(LIMIT, events.recv()).await.unwrap(),
+        Some(PlatformEvent::HotkeyRepeat { binding_id: 3, registration: Some(CommandToken(3)), mode, permit, .. }) if mode == "resize" && permit.claim()
     ));
 }
 
@@ -489,7 +523,18 @@ async fn service_freeze_during_resolved_ingress_cannot_pass() {
     let listener = spawn_listener(
         bus.connect().await,
         KGLOBALACCEL_BUS_NAME.into(),
-        Arc::new(Mutex::new(BTreeMap::from([("mode-main-id-2".into(), 2)]))),
+        Arc::new(Mutex::new(KGlobalAccelActionMap::new(
+            "main".into(),
+            None,
+            BTreeMap::from([(
+                "mode-main-id-2".into(),
+                KGlobalAccelBinding {
+                    binding_id: 2,
+                    repeatable: false,
+                    registered_at: zbus::message::Sequence::default(),
+                },
+            )]),
+        ))),
         Arc::new(move |ev| {
             assert!(matches!(
                 ev,

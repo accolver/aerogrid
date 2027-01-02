@@ -949,10 +949,11 @@ fn synthesize_profile(
         sink,
     );
 
+    let restrict_repeat = matches!(profile, TargetProfile::MacOs | TargetProfile::LinuxKde);
     cfg.keymaps = cfg
         .modes
         .iter()
-        .map(|(name, mode)| export_profile_keymap(name, mode, profile == TargetProfile::MacOs))
+        .map(|(name, mode)| export_profile_keymap(name, mode, restrict_repeat))
         .collect();
 
     cfg

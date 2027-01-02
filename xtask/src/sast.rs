@@ -30,6 +30,7 @@ const REQUIRED_SEMGREP_RULE_IDS: &[&str] = &[
     "aerospace.rust.libc-fchmod-socket",
     "aerospace.rust.wayland-proc-exe-auth",
     "aerospace.rust.plasma-tray-role",
+    "aerospace.rust.kglobalaccel-owner-sender",
     "aerospace.rust.kde-unsafe-kglobalaccel-flags",
     "aerospace.js.bridge-eval-and-banned-gnome-apis",
     "aerospace.js.gnome-unbounded-readline",
@@ -481,6 +482,31 @@ pub fn scan_rust_source(rel_path: &Path, source: &str) -> Vec<SastFinding> {
     };
 
     for (idx, tok) in tokens.iter().enumerate() {
+        if rel_str == "crates/aero-backend-linux-wayland/src/kglobalaccel.rs"
+            && !ctx.is_in_test_code(idx)
+            && tok.text == "if"
+            && let Some(end) = tokens[idx..].iter().position(|t| t.text == "{")
+        {
+            // The match rule and the later shortcut check do not authenticate raw owner changes.
+            let compares = |field: &str, value: &str| {
+                tokens[idx..idx + end].windows(7).any(|window| {
+                    window
+                        .iter()
+                        .map(|t| t.text.as_str())
+                        .eq([field, "=", "=", "Some", "(", value, ")"])
+                })
+            };
+            if compares("member", "NameOwnerChanged") && !compares("sender", "org.freedesktop.DBus")
+            {
+                findings.push(SastFinding {
+                    rule_id: "sast.rust.kglobalaccel-owner-sender",
+                    path: rel_path.to_path_buf(),
+                    line: tok.line,
+                    message: "require the D-Bus daemon sender before accepting NameOwnerChanged"
+                        .into(),
+                });
+            }
+        }
         if rel_str == "crates/aero-backend-linux-wayland/src/sni_tray.rs"
             && tok.text == "fn"
             && tokens
@@ -3151,6 +3177,41 @@ pub fn takes_fn_ptr(_cb: extern "C" fn([u8; 4])) {
             scan_bridge_source(path, "remaining.new_from_bytes(n, size - n)").len(),
             0
         );
+    }
+
+    #[test]
+    fn kglobalaccel_name_owner_changed_requires_bus_sender() {
+        let path = Path::new("crates/aero-backend-linux-wayland/src/kglobalaccel.rs");
+        let source = r#"
+            rule.sender("org.freedesktop.DBus").member("NameOwnerChanged");
+            let sender = hdr.sender().map(zbus::names::UniqueName::as_str);
+            if iface == Some("org.freedesktop.DBus") && member == Some("NameOwnerChanged") {
+                if let Ok((name, _old, new_owner)) = msg.body().deserialize::<(String, String, String)>()
+                    && name == service_name
+                {
+                    expected_owner = (!new_owner.is_empty()).then_some(new_owner);
+                }
+                continue;
+            }
+            if sender.is_none() || sender != expected_owner.as_deref() { continue; }
+        "#;
+        let findings = scan_rust_source(path, source);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule_id, "sast.rust.kglobalaccel-owner-sender");
+        assert_eq!(findings[0].line, 4);
+
+        let guarded = source.replace(
+            "&& member",
+            "&& sender == Some(\"org.freedesktop.DBus\")\n && member",
+        );
+        assert_eq!(scan_rust_source(path, &guarded), []);
+        let wrong = guarded.replace(
+            "sender == Some(\"org.freedesktop.DBus\")",
+            "sender == Some(\":1.42\")",
+        );
+        assert_eq!(scan_rust_source(path, &wrong), findings);
+        let other = Path::new("crates/aero-backend-linux-wayland/src/other.rs");
+        assert_eq!(scan_rust_source(other, source), []);
     }
 
     #[test]
