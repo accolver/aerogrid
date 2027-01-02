@@ -87,7 +87,10 @@ async fn check_read_only(panel: &zbus::Connection, menu: &Proxy<'_>) -> Result<(
             &(vec![2i32, 3, 4, 5, 14, 15], vec!["enabled"]),
         )
         .await?;
-    assert_eq!(props.len(), 4);
+    // Settings and App Rules are omitted in read-only mode, not merely disabled.
+    let mut ids: Vec<_> = props.iter().map(|(id, _)| *id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [2, 4, 5]);
     for (id, prop) in props {
         assert_eq!(bool::try_from(&prop["enabled"])?, id == 5);
     }

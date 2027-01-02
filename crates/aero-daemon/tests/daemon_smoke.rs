@@ -296,7 +296,9 @@ fn run_recover_only_cmd(
     use aero_ipc::unix_sec::read_private_file_0600_bounded;
     use aero_ipc::{MAX_RECOVERY_STATUS_BYTES, RecoveryStatusReport};
 
+    // Exercise WAL recovery, never the host compositor's D-Bus recovery path.
     let out = Command::new(bin)
+        .env("AEROGRID_BACKEND", "mock")
         .arg("--recover-only")
         .args(extra_args)
         .args([
@@ -446,6 +448,7 @@ fn aerogrid_daemon_watchdog_and_cli_recover_windows_handoff_end_to_end() {
             std::fs::write(&wal_path, serde_json::to_vec(&live_doc).unwrap_or_default()).is_ok()
         );
         let mut wd = Command::new(&sibling_watchdog)
+            .env("AEROGRID_BACKEND", "mock")
             .args([
                 "--socket",
                 sock_path.to_str().unwrap_or_default(),
@@ -513,6 +516,7 @@ fn verify_cli_recover_windows_handoff(sibling_cli: &std::path::Path, tmp_root: &
 
     let mut cmd = Command::new(sibling_cli);
     cmd.env("HOME", &cli_home)
+        .env("AEROGRID_BACKEND", "mock")
         .env("XDG_STATE_HOME", &cli_state)
         .env_remove("AEROGRID_SOCKET");
 

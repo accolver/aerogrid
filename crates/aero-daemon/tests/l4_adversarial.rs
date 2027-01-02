@@ -9404,7 +9404,7 @@ enabled = true
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_daemon_handle_serves_real_uds_ipc_end_to_end() {
-    use aero_daemon::{DaemonHandle, DiskWalWriter, HeadlessMockBackend};
+    use aero_daemon::{DiskWalWriter, HeadlessMockBackend};
     use aero_ipc::client::{IpcClient, IpcClientConfig};
     use aero_ipc::server::{IpcServer, IpcServerConfig};
 
@@ -9426,10 +9426,9 @@ async fn live_daemon_handle_serves_real_uds_ipc_end_to_end() {
     );
     let hub = SubscriberHub::new();
     let backend = Arc::new(HeadlessMockBackend::new(profile.default_capabilities()));
-    let wal = Arc::new(DiskWalWriter::new(wal_path));
     let coordinator = Arc::new(PlanCoordinator::new(
         backend.clone(),
-        wal,
+        Arc::new(DiskWalWriter::new(wal_path)),
         PlanCoordinatorConfig::default(),
     ));
     let handle = DaemonHandle::spawn(
@@ -17929,7 +17928,7 @@ workspace = 'M'
     for dispatch in h.backend.dispatches() {
         if let MockDispatch::ShowAndMove { ops, .. } = dispatch {
             for op in ops {
-                if matches!(op.handle.0, 1 | 2 | 3) {
+                if matches!(op.handle.0, 1..=3) {
                     assert!(op.is_floating && !op.is_native_fullscreen);
                     assert_eq!(op.target_rect, Rect::new(0, 0, 800, 600));
                     floats.insert(op.handle.0);
@@ -18123,83 +18122,44 @@ run = 'move-node-to-workspace Z'
     world.assert_invariants(true, true);
 }
 
-#[test]
-fn app_launch_places_adopted_windows_on_startup_without_focus_jump_and_skips_hidden_apps() {
-    let mut h = L4Harness::with_execution(
-        r"
-config-version = 2
-[app-launch.'com.todoist.mac.Todoist']
-floating = true
-workspace = 'S'
-[app-launch.'com.mitchellh.ghostty']
-workspace = 'C'
-[app-launch.'com.spotify.client']
-workspace = 'M'
-",
-        TargetProfile::MacOs,
-        false,
-        false,
-    );
-
-    // 1. Existing open apps discovered on macOS restart (`MacWindowDiscovered`, before
-    //    `enqueue_after_startup_command`). Active workspace stays `1`.
-    let make_mac = |handle: u64, pid: u32, app_id: &str, app_hidden: bool| WindowCreationInfo {
-        handle: PlatformWindowHandle(handle),
-        pid,
-        process_start_time: 1000 + u64::from(pid),
+fn mac_launch_window(handle: u64, pid: u32, app_id: &str, app_hidden: bool) -> WindowCreationInfo {
+    WindowCreationInfo {
         app_id: app_id.to_owned(),
         app_name: app_id.to_owned(),
-        title: "Main".to_owned(),
         frame: Rect::new(40, 40, 800, 600),
-        is_floating_default: false,
-        is_native_fullscreen: false,
-        is_minimized: false,
         is_app_hidden: app_hidden,
-        is_xwayland: false,
-    };
-
-    for (handle, pid, app_id, app_hidden) in [
-        (10, 100, "com.todoist.mac.Todoist", false),
-        (20, 200, "com.mitchellh.ghostty", false),
-        (30, 300, "com.spotify.client", true), // Cmd+H hidden at startup
-    ] {
-        let at = h.clock.advance_ms(5);
-        h.brain
-            .push_platform_event(PlatformEvent::MacWindowDiscovered {
-                info: Box::new(make_mac(handle, pid, app_id, app_hidden)),
-                lifetime: aero_platform::backend::OneShotPermit::default(),
-                at,
-            });
-        h.brain.drain_all(at);
+        ..test_window(handle, pid, "Main")
     }
+}
 
-    // Active workspace MUST remain "1" (no focus jump during startup adoption).
-    let active_ws = h.brain.world().workspaces()[h.brain.world().global_focus().workspace]
-        .name
-        .as_str()
-        .to_owned();
-    assert_eq!(active_ws, "1");
+fn discover_mac_window(h: &mut L4Harness, info: WindowCreationInfo) {
+    let at = h.clock.advance_ms(5);
+    h.brain
+        .push_platform_event(PlatformEvent::MacWindowDiscovered {
+            info: Box::new(info),
+            lifetime: aero_platform::backend::OneShotPermit::default(),
+            at,
+        });
+    h.brain.drain_all(at);
+}
 
+fn assert_startup_adoption(h: &L4Harness, ghostty_wk: aero_core::WindowKey) {
+    assert_eq!(mac_workspace(h), "1");
     // Todoist is Floating on "S" and parked (hidden); Ghostty is Tiling on "C" and parked.
     let todoist_wk = h
         .brain
         .world()
         .window_by_handle(PlatformWindowHandle(10))
         .unwrap_or_else(|| panic!("missing todoist"));
-    let ghostty_wk = h
-        .brain
-        .world()
-        .window_by_handle(PlatformWindowHandle(20))
-        .unwrap_or_else(|| panic!("missing ghostty"));
     let spotify_wk = h
         .brain
         .world()
         .window_by_handle(PlatformWindowHandle(30))
         .unwrap_or_else(|| panic!("missing spotify"));
 
-    let todoist_ws = h.brain.world().window_workspace(todoist_wk);
+    let todoist_workspace = h.brain.world().window_workspace(todoist_wk);
     assert_eq!(
-        todoist_ws.map(|ws| h.brain.world().workspaces()[ws].name.as_str()),
+        todoist_workspace.map(|ws| h.brain.world().workspaces()[ws].name.as_str()),
         Some("S")
     );
     assert!(matches!(
@@ -18208,9 +18168,9 @@ workspace = 'M'
     ));
     assert!(h.brain.is_window_hidden(PlatformWindowHandle(10)));
 
-    let ghostty_ws = h.brain.world().window_workspace(ghostty_wk);
+    let ghostty_workspace = h.brain.world().window_workspace(ghostty_wk);
     assert_eq!(
-        ghostty_ws.map(|ws| h.brain.world().workspaces()[ws].name.as_str()),
+        ghostty_workspace.map(|ws| h.brain.world().workspaces()[ws].name.as_str()),
         Some("C")
     );
     assert!(matches!(
@@ -18240,17 +18200,44 @@ workspace = 'M'
         )),
         "Cmd+H hidden app on empty active workspace must never receive FocusOp"
     );
+}
+
+#[test]
+fn app_launch_places_adopted_windows_on_startup_without_focus_jump_and_skips_hidden_apps() {
+    let toml = r"
+config-version = 2
+[app-launch.'com.todoist.mac.Todoist']
+floating = true
+workspace = 'S'
+[app-launch.'com.mitchellh.ghostty']
+workspace = 'C'
+[app-launch.'com.spotify.client']
+workspace = 'M'
+";
+    let mut h = L4Harness::with_execution(toml, TargetProfile::MacOs, false, false);
+
+    // 1. Existing open apps discovered on macOS restart (`MacWindowDiscovered`, before
+    //    `enqueue_after_startup_command`). Active workspace stays `1`.
+    for (handle, pid, app_id, app_hidden) in [
+        (10, 100, "com.todoist.mac.Todoist", false),
+        (20, 200, "com.mitchellh.ghostty", false),
+        (30, 300, "com.spotify.client", true), // Cmd+H hidden at startup
+    ] {
+        discover_mac_window(&mut h, mac_launch_window(handle, pid, app_id, app_hidden));
+    }
+    let ghostty_wk = h
+        .brain
+        .world()
+        .window_by_handle(PlatformWindowHandle(20))
+        .unwrap_or_else(|| panic!("missing ghostty"));
+    assert_startup_adoption(&h, ghostty_wk);
 
     // Adopting another Cmd+H hidden app when workspace "1" has a visible window MUST NOT
     // overwrite global_focus().window or dispatch FocusOp to the hidden app.
-    let at = h.clock.advance_ms(5);
-    h.brain
-        .push_platform_event(PlatformEvent::MacWindowDiscovered {
-            info: Box::new(make_mac(40, 400, "com.apple.TextEdit", false)),
-            lifetime: aero_platform::backend::OneShotPermit::default(),
-            at,
-        });
-    h.brain.drain_all(at);
+    discover_mac_window(
+        &mut h,
+        mac_launch_window(40, 400, "com.apple.TextEdit", false),
+    );
     let visible_wk = h
         .brain
         .world()
@@ -18258,14 +18245,10 @@ workspace = 'M'
         .unwrap_or_else(|| panic!("missing visible window"));
     assert_eq!(h.brain.world().global_focus().window, Some(visible_wk));
 
-    let at = h.clock.advance_ms(5);
-    h.brain
-        .push_platform_event(PlatformEvent::MacWindowDiscovered {
-            info: Box::new(make_mac(41, 401, "com.spotify.client", true)),
-            lifetime: aero_platform::backend::OneShotPermit::default(),
-            at,
-        });
-    h.brain.drain_all(at);
+    discover_mac_window(
+        &mut h,
+        mac_launch_window(41, 401, "com.spotify.client", true),
+    );
     assert_eq!(
         h.brain.world().global_focus().window,
         Some(visible_wk),
@@ -18288,17 +18271,12 @@ workspace = 'M'
     let at = h.clock.advance_ms(5);
     h.brain
         .push_platform_event(PlatformEvent::MacWindowCreated {
-            info: Box::new(make_mac(11, 100, "com.todoist.mac.Todoist", false)),
+            info: Box::new(mac_launch_window(11, 100, "com.todoist.mac.Todoist", false)),
             lifetime: aero_platform::backend::OneShotPermit::default(),
             at,
         });
     h.brain.drain_all(at);
-    assert_eq!(
-        h.brain.world().workspaces()[h.brain.world().global_focus().workspace]
-            .name
-            .as_str(),
-        "1"
-    );
+    assert_eq!(mac_workspace(&h), "1");
 
     // 3. Real `reload-config` after moving Ghostty to "1" MUST NOT move Ghostty back to "C".
     assert_eq!(h.run_ipc_sync(&["workspace", "C"]).exit_code, 0);
@@ -18311,22 +18289,11 @@ workspace = 'M'
     let [reload] = &h.brain.take_pending_async_reloads()[..] else {
         panic!("expected pending async reload-config");
     };
-    let reloaded_toml = r"
-config-version = 2
-[app-launch.'com.todoist.mac.Todoist']
-floating = true
-workspace = 'S'
-[app-launch.'com.mitchellh.ghostty']
-workspace = 'C'
-[app-launch.'com.spotify.client']
-workspace = 'M'
-"
-    .to_owned();
     h.brain.resume_config_reload(
         reload.token,
         Ok(aero_daemon::LoadedConfigSource {
-            content_hash: *blake3::hash(reloaded_toml.as_bytes()).as_bytes(),
-            raw_toml: reloaded_toml,
+            content_hash: *blake3::hash(toml.as_bytes()).as_bytes(),
+            raw_toml: toml.to_owned(),
             active_path: None,
             merge_defaults: false,
         }),
@@ -18456,25 +18423,11 @@ fn new_window_placement_root_always_inserts_at_workspace_root() {
     h.brain.world().assert_invariants(true, true);
 }
 
-#[test]
-fn hotkeys_suspended_unregisters_ignores_rebinds_and_restores_enabled_or_disabled() {
-    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-    let cfg_path = dir.path().join("aerospace.toml");
-    let toml = r#"
-config-version = 2
-
-[mode.main.binding]
-alt-1 = 'workspace 1'
-alt-2 = 'workspace 2'
-alt-shift-e = 'enable toggle'
-
-[mode.service.binding]
-esc = 'mode main'
-f = ['layout floating tiling', 'mode main']
-"#;
-    std::fs::write(&cfg_path, toml).unwrap_or_else(|e| panic!("write config: {e}"));
-
-    let clock = SimClock::new(10_000);
+fn mac_config_harness(
+    toml: &str,
+    cfg_path: Option<std::path::PathBuf>,
+    clock: SimClock,
+) -> L4Harness {
     let parsed = parse_config_str(
         toml,
         &ParseOptions {
@@ -18491,7 +18444,7 @@ f = ['layout floating tiling', 'mode main']
     let wal = Arc::new(FaultWalWriter::new());
     let coordinator = Arc::new(PlanCoordinator::new(
         backend.clone(),
-        wal,
+        wal.clone(),
         PlanCoordinatorConfig::default(),
     ));
     let hub = SubscriberHub::new();
@@ -18499,8 +18452,8 @@ f = ['layout floating tiling', 'mode main']
         BrainConfig {
             profile: TargetProfile::MacOs,
             config: parsed.active_config().clone(),
-            explicit_config_path: Some(cfg_path.clone()),
-            config_path: Some(cfg_path),
+            explicit_config_path: cfg_path.clone(),
+            config_path: cfg_path,
             initial_config_hash: None,
             monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
             read_only: false,
@@ -18512,22 +18465,20 @@ f = ['layout floating tiling', 'mode main']
         Arc::clone(&hub),
         clock.now(),
     );
-    let mut h = L4Harness {
+    L4Harness {
         stream: 0,
         clock,
         backend,
-        wal: Arc::new(FaultWalWriter::new()),
+        wal,
         coordinator,
         hub,
         brain,
         next_req_id: 1,
-    };
-    let _w = h.spawn_window(10, 100, "Editor");
-    let before_suspend = h.backend.dispatches().len();
+    }
+}
 
-    // 1. Suspending hotkeys installs an empty keymap immediately.
-    h.brain.set_hotkeys_suspended(true);
-    let suspend_dispatches: Vec<_> = h.backend.dispatches()[before_suspend..]
+fn binding_updates_since(h: &L4Harness, start: usize) -> Vec<(String, usize)> {
+    h.backend.dispatches()[start..]
         .iter()
         .filter_map(|d| match d {
             MockDispatch::SetActiveBindings {
@@ -18537,7 +18488,34 @@ f = ['layout floating tiling', 'mode main']
             } => Some((mode.clone(), *binding_count)),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn hotkeys_suspended_unregisters_ignores_rebinds_and_restores_enabled_or_disabled() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let cfg_path = dir.path().join("aerospace.toml");
+    let toml = r"
+config-version = 2
+
+[mode.main.binding]
+alt-1 = 'workspace 1'
+alt-2 = 'workspace 2'
+alt-shift-e = 'enable toggle'
+
+[mode.service.binding]
+esc = 'mode main'
+f = ['layout floating tiling', 'mode main']
+";
+    std::fs::write(&cfg_path, toml).unwrap_or_else(|e| panic!("write config: {e}"));
+
+    let mut h = mac_config_harness(toml, Some(cfg_path), SimClock::new(10_000));
+    let _w = h.spawn_window(10, 100, "Editor");
+    let before_suspend = h.backend.dispatches().len();
+
+    // 1. Suspending hotkeys installs an empty keymap immediately.
+    h.brain.set_hotkeys_suspended(true);
+    let suspend_dispatches = binding_updates_since(&h, before_suspend);
     assert_eq!(suspend_dispatches, vec![(String::new(), 0)]);
 
     // 2. While suspended, `mode service`, `reload-config`, and hotkey events must not re-grab or fire.
@@ -18569,102 +18547,62 @@ f = ['layout floating tiling', 'mode main']
     // 3. Resuming hotkeys while enabled restores the active mode (`service`).
     let before_resume = h.backend.dispatches().len();
     h.brain.set_hotkeys_suspended(false);
-    let resume_dispatches: Vec<_> = h.backend.dispatches()[before_resume..]
-        .iter()
-        .filter_map(|d| match d {
-            MockDispatch::SetActiveBindings {
-                mode,
-                binding_count,
-                ..
-            } => Some((mode.clone(), *binding_count)),
-            _ => None,
-        })
-        .collect();
+    let resume_dispatches = binding_updates_since(&h, before_resume);
     assert_eq!(resume_dispatches, vec![("service".to_owned(), 2)]);
 
     // 4. Disable WM, suspend, and resume: must restore only the disabled resume keymap (1 binding).
     assert_eq!(h.run_ipc_sync(&["enable", "off"]).exit_code, 0);
     let before_disabled_suspend = h.backend.dispatches().len();
     h.brain.set_hotkeys_suspended(true);
-    let disabled_suspend: Vec<_> = h.backend.dispatches()[before_disabled_suspend..]
-        .iter()
-        .filter_map(|d| match d {
-            MockDispatch::SetActiveBindings {
-                mode,
-                binding_count,
-                ..
-            } => Some((mode.clone(), *binding_count)),
-            _ => None,
-        })
-        .collect();
+    let disabled_suspend = binding_updates_since(&h, before_disabled_suspend);
     assert_eq!(disabled_suspend, vec![(String::new(), 0)]);
 
     let before_disabled_resume = h.backend.dispatches().len();
     h.brain.set_hotkeys_suspended(false);
-    let disabled_resume: Vec<_> = h.backend.dispatches()[before_disabled_resume..]
-        .iter()
-        .filter_map(|d| match d {
-            MockDispatch::SetActiveBindings {
-                mode,
-                binding_count,
-                ..
-            } => Some((mode.clone(), *binding_count)),
-            _ => None,
-        })
-        .collect();
+    let disabled_resume = binding_updates_since(&h, before_disabled_resume);
     assert_eq!(disabled_resume, vec![("disabled".to_owned(), 1)]);
+}
+
+fn assert_ipc_success(brain: &mut DaemonBrain, at: SimInstant, request_id: u64, args: &[&str]) {
+    brain.submit_ipc_request(
+        request_id,
+        ClientRequest::new(
+            args.iter().map(|s| (*s).to_owned()).collect(),
+            String::new(),
+            None,
+            None,
+        ),
+        false,
+        at,
+    );
+    brain.drain_all(at);
+    let reply = brain
+        .take_completed_ipc()
+        .into_iter()
+        .find(|r| r.request_id == request_id)
+        .unwrap_or_else(|| panic!("missing reply for {args:?}"));
+    assert_eq!(
+        reply.answer.exit_code, 0,
+        "{args:?}: {}",
+        reply.answer.stderr
+    );
 }
 
 #[test]
 fn app_launch_floating_window_tiles_via_layout_toggle_and_stays_tiled_after_reload() {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
     let cfg_path = dir.path().join("aerogrid.toml");
-    let toml = r#"
+    let toml = r"
 config-version = 2
 
 [app-launch.'org.test.app100']
 floating = true
-"#;
+";
     std::fs::write(&cfg_path, toml).unwrap_or_else(|e| panic!("write config: {e}"));
 
-    let clock = SimClock::new(10_000);
-    let parsed = parse_config_str(
-        toml,
-        &ParseOptions {
-            active_profile: TargetProfile::MacOs,
-            inherited_env: BTreeMap::new(),
-            running_experimental_native_tabs: None,
-            merge_defaults: false,
-        },
-    );
-    assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
-    let backend = Arc::new(MockPlatformBackend::new(
-        TargetProfile::MacOs.default_capabilities(),
-    ));
-    let wal = Arc::new(FaultWalWriter::new());
-    let coordinator = Arc::new(PlanCoordinator::new(
-        backend.clone(),
-        wal,
-        PlanCoordinatorConfig::default(),
-    ));
-    let hub = SubscriberHub::new();
-    let mut brain = DaemonBrain::new(
-        BrainConfig {
-            profile: TargetProfile::MacOs,
-            config: parsed.active_config().clone(),
-            explicit_config_path: Some(cfg_path.clone()),
-            config_path: Some(cfg_path),
-            initial_config_hash: None,
-            monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
-            read_only: false,
-            server_version_and_hash: "0.1.0-l4".to_owned(),
-            sync_plan_execution: true,
-        },
-        backend,
-        coordinator,
-        hub,
-        clock.now(),
-    );
+    let L4Harness {
+        mut brain, clock, ..
+    } = mac_config_harness(toml, Some(cfg_path), SimClock::new(10_000));
     brain.enqueue_after_startup_command();
     brain.drain_all(clock.advance_ms(1));
 
@@ -18689,28 +18627,7 @@ floating = true
 
     // Toggle to tiling (`layout floating tiling`, matching `alt+shift+;` then `f`).
     let at = clock.advance_ms(10);
-    brain.submit_ipc_request(
-        1,
-        ClientRequest::new(
-            vec![
-                "layout".to_owned(),
-                "floating".to_owned(),
-                "tiling".to_owned(),
-            ],
-            String::new(),
-            None,
-            None,
-        ),
-        false,
-        at,
-    );
-    brain.drain_all(at);
-    let reply = brain
-        .take_completed_ipc()
-        .into_iter()
-        .find(|r| r.request_id == 1)
-        .unwrap_or_else(|| panic!("missing layout reply"));
-    assert_eq!(reply.answer.exit_code, 0, "stderr: {}", reply.answer.stderr);
+    assert_ipc_success(&mut brain, at, 1, &["layout", "floating", "tiling"]);
     assert!(
         matches!(
             brain.world().windows()[wk].placement(),
@@ -18721,23 +18638,7 @@ floating = true
 
     // Subsequent `reload-config` must keep the already-tiled window tiled.
     let at = clock.advance_ms(10);
-    brain.submit_ipc_request(
-        2,
-        ClientRequest::new(vec!["reload-config".to_owned()], String::new(), None, None),
-        false,
-        at,
-    );
-    brain.drain_all(at);
-    let reload_reply = brain
-        .take_completed_ipc()
-        .into_iter()
-        .find(|r| r.request_id == 2)
-        .unwrap_or_else(|| panic!("missing reload-config reply"));
-    assert_eq!(
-        reload_reply.answer.exit_code, 0,
-        "stderr: {}",
-        reload_reply.answer.stderr
-    );
+    assert_ipc_success(&mut brain, at, 2, &["reload-config"]);
     assert!(
         matches!(
             brain.world().windows()[wk].placement(),
@@ -18760,7 +18661,7 @@ fn settings_snapshot_populates_monitors_excluding_virtual_fallback_and_focus_app
             merge_defaults: false,
         },
     );
-    assert!(parsed.errors.is_empty());
+    assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
     let backend = Arc::new(MockPlatformBackend::new(
         TargetProfile::MacOs.default_capabilities(),
     ));
@@ -18840,7 +18741,7 @@ fn settings_snapshot_populates_monitors_excluding_virtual_fallback_and_focus_app
         serde_json::from_str(legacy_json).unwrap_or_else(|e| panic!("deserialize legacy: {e}"));
     assert_eq!(decoded.focus_app.as_deref(), Some("org.test.legacy"));
     assert!(!decoded.open_app_rules);
-    assert!(decoded.monitors.is_empty());
+    assert_eq!(decoded.monitors, []);
 
     // 2. When all physical monitors unplug and WorldState inserts a virtual fallback,
     //    `settings_snapshot` excludes the virtual fallback monitor.
@@ -18858,6 +18759,18 @@ fn settings_snapshot_populates_monitors_excluding_virtual_fallback_and_focus_app
         "virtual fallback monitor must be excluded from settings_snapshot.monitors: {:?}",
         fallback_snap.monitors
     );
+}
+
+fn window_workspace_name(brain: &DaemonBrain, handle: u64) -> &str {
+    let wk = brain
+        .world()
+        .window_by_handle(PlatformWindowHandle(handle))
+        .unwrap_or_else(|| panic!("missing window handle {handle}"));
+    let ws_key = brain
+        .world()
+        .window_workspace(wk)
+        .unwrap_or_else(|| panic!("missing workspace for window handle {handle}"));
+    brain.world().workspaces()[ws_key].name.as_str()
 }
 
 #[test]
@@ -18882,59 +18795,11 @@ run = 'move-node-to-workspace S'
 if = 'true'
 run = 'move-node-to-workspace 5'
 ";
-    let parsed = parse_config_str(
-        toml,
-        &ParseOptions {
-            active_profile: TargetProfile::MacOs,
-            inherited_env: BTreeMap::new(),
-            running_experimental_native_tabs: None,
-            merge_defaults: false,
-        },
-    );
-    assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
-
-    let clock = SimClock::new(20_000);
-    let backend = Arc::new(MockPlatformBackend::new(
-        TargetProfile::MacOs.default_capabilities(),
-    ));
-    let wal = Arc::new(FaultWalWriter::new());
-    let coordinator = Arc::new(PlanCoordinator::new(
-        backend.clone(),
-        wal,
-        PlanCoordinatorConfig::default(),
-    ));
-    let hub = SubscriberHub::new();
-    let mut brain = DaemonBrain::new(
-        BrainConfig {
-            profile: TargetProfile::MacOs,
-            config: parsed.active_config().clone(),
-            explicit_config_path: None,
-            config_path: None,
-            initial_config_hash: None,
-            monitors: vec![test_monitor("m1", 0, 1920, 1080, 1.0)],
-            read_only: false,
-            server_version_and_hash: "0.1.0-l4".to_owned(),
-            sync_plan_execution: true,
-        },
-        backend,
-        coordinator,
-        hub,
-        clock.now(),
-    );
+    let L4Harness {
+        mut brain, clock, ..
+    } = mac_config_harness(toml, None, SimClock::new(20_000));
     brain.enqueue_after_startup_command();
     brain.drain_all(clock.advance_ms(1));
-
-    let workspace_of = |brain: &DaemonBrain, handle: u64| -> String {
-        let wk = brain
-            .world()
-            .window_by_handle(PlatformWindowHandle(handle))
-            .unwrap_or_else(|| panic!("missing window handle {handle}"));
-        let ws_key = brain
-            .world()
-            .window_workspace(wk)
-            .unwrap_or_else(|| panic!("missing workspace for window handle {handle}"));
-        brain.world().workspaces()[ws_key].name.as_str().to_owned()
-    };
 
     // 1. Spawn a regular Todoist window ("Inbox").
     //    `[app-launch]` places it floating on workspace "2" and overrides the simple
@@ -18964,7 +18829,7 @@ run = 'move-node-to-workspace 5'
         "Todoist main window must be floating from [app-launch]"
     );
     assert_eq!(
-        workspace_of(&brain, 101),
+        window_workspace_name(&brain, 101),
         "2",
         "[app-launch] must override simple on-window-detected and block trailing catch-all"
     );
@@ -18987,7 +18852,7 @@ run = 'move-node-to-workspace 5'
         .unwrap_or_else(|| panic!("expected Todoist Quick Add window"));
     let wid_quick = brain.world().windows()[wk_quick].id;
     assert_eq!(
-        workspace_of(&brain, 102),
+        window_workspace_name(&brain, 102),
         "Q",
         "non-simple title-matching callback must still run for Quick Add"
     );
@@ -19000,39 +18865,36 @@ run = 'move-node-to-workspace 5'
     brain.push_platform_event(PlatformEvent::WindowCreated { info: other, at });
     brain.drain_all(at);
     assert_eq!(
-        workspace_of(&brain, 103),
+        window_workspace_name(&brain, 103),
         "5",
         "trailing catch-all must fire for non-Todoist windows"
     );
 
+    assert_rerun_window_callbacks(&mut brain, &clock, wid_main, wid_quick);
+}
+
+fn assert_rerun_window_callbacks(
+    brain: &mut DaemonBrain,
+    clock: &SimClock,
+    wid_main: WindowId,
+    wid_quick: WindowId,
+) {
     // 4. `run-callback on-window-detected --window-id <wid_main>` MUST also skip the
     //    overridden simple callback and keep the stop-barrier intact (stays on "2").
     let at = clock.advance_ms(10);
-    brain.submit_ipc_request(
-        1,
-        ClientRequest::new(
-            vec![
-                "run-callback".to_owned(),
-                "on-window-detected".to_owned(),
-                "--window-id".to_owned(),
-                wid_main.0.to_string(),
-            ],
-            String::new(),
-            None,
-            None,
-        ),
-        false,
+    assert_ipc_success(
+        brain,
         at,
+        1,
+        &[
+            "run-callback",
+            "on-window-detected",
+            "--window-id",
+            &wid_main.0.to_string(),
+        ],
     );
-    brain.drain_all(at);
-    let reply = brain
-        .take_completed_ipc()
-        .into_iter()
-        .find(|r| r.request_id == 1)
-        .unwrap_or_else(|| panic!("missing single-window run-callback reply"));
-    assert_eq!(reply.answer.exit_code, 0, "stderr: {}", reply.answer.stderr);
     assert_eq!(
-        workspace_of(&brain, 101),
+        window_workspace_name(brain, 101),
         "2",
         "single-window run-callback must keep Todoist main window on workspace 2"
     );
@@ -19040,69 +18902,33 @@ run = 'move-node-to-workspace 5'
     // 5. Move Quick Add back to workspace "2", then run `run-callback --for-every-window
     //    on-window-detected`: Quick Add moves back to "Q", while Todoist main stays on "2".
     let at = clock.advance_ms(10);
-    brain.submit_ipc_request(
-        2,
-        ClientRequest::new(
-            vec![
-                "move-node-to-workspace".to_owned(),
-                "--window-id".to_owned(),
-                wid_quick.0.to_string(),
-                "2".to_owned(),
-            ],
-            String::new(),
-            None,
-            None,
-        ),
-        false,
+    assert_ipc_success(
+        brain,
         at,
+        2,
+        &[
+            "move-node-to-workspace",
+            "--window-id",
+            &wid_quick.0.to_string(),
+            "2",
+        ],
     );
-    brain.drain_all(at);
-    let move_reply = brain
-        .take_completed_ipc()
-        .into_iter()
-        .find(|r| r.request_id == 2)
-        .unwrap_or_else(|| panic!("missing move-node-to-workspace reply"));
-    assert_eq!(
-        move_reply.answer.exit_code, 0,
-        "stderr: {}",
-        move_reply.answer.stderr
-    );
-    assert_eq!(workspace_of(&brain, 102), "2");
+    assert_eq!(window_workspace_name(brain, 102), "2");
 
     let at = clock.advance_ms(10);
-    brain.submit_ipc_request(
-        3,
-        ClientRequest::new(
-            vec![
-                "run-callback".to_owned(),
-                "--for-every-window".to_owned(),
-                "on-window-detected".to_owned(),
-            ],
-            String::new(),
-            None,
-            None,
-        ),
-        false,
+    assert_ipc_success(
+        brain,
         at,
-    );
-    brain.drain_all(at);
-    let all_reply = brain
-        .take_completed_ipc()
-        .into_iter()
-        .find(|r| r.request_id == 3)
-        .unwrap_or_else(|| panic!("missing --for-every-window run-callback reply"));
-    assert_eq!(
-        all_reply.answer.exit_code, 0,
-        "stderr: {}",
-        all_reply.answer.stderr
+        3,
+        &["run-callback", "--for-every-window", "on-window-detected"],
     );
     assert_eq!(
-        workspace_of(&brain, 101),
+        window_workspace_name(brain, 101),
         "2",
         "--for-every-window run-callback must keep Todoist main on workspace 2"
     );
     assert_eq!(
-        workspace_of(&brain, 102),
+        window_workspace_name(brain, 102),
         "Q",
         "--for-every-window run-callback must still execute non-simple Quick Add callback"
     );

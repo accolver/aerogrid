@@ -38,7 +38,7 @@ const LIMIT: Duration = Duration::from_secs(8);
 struct Session<W = FaultWalWriter> {
     wal: Arc<W>,
     backend: Arc<KdeBackend>,
-    brain: DaemonBrain,
+    brain: Box<DaemonBrain>,
     clock: SimClock,
     coordinator: Arc<PlanCoordinator>,
     proxy: Proxy<'static>,
@@ -119,7 +119,7 @@ impl<W: WalWriter + 'static> Session<W> {
             },
         );
         assert_eq!(config.errors, []);
-        let mut brain = DaemonBrain::new(
+        let mut brain = Box::new(DaemonBrain::new(
             BrainConfig {
                 profile,
                 config: config.active_config().clone(),
@@ -135,7 +135,7 @@ impl<W: WalWriter + 'static> Session<W> {
             coordinator.clone(),
             SubscriberHub::new(),
             clock.now(),
-        );
+        ));
         let mut windows = vec![window("silent", 100)];
         if witness {
             windows.push(window("witness", 200));

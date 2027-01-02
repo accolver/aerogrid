@@ -347,6 +347,13 @@ impl DaemonHandle {
     /// Returns `Err(event)` ONLY when the bounded inbox is currently full so the caller can hand
     /// off delivery asynchronously onto `rt_handle.spawn(...)`. Returns `Ok(())` if delivered or if
     /// the Brain actor has already shut down.
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::result_large_err,
+            reason = "Return ownership of the original event on backpressure without allocating in the OS callback"
+        )
+    )]
     pub fn try_send_platform_event_or_return(
         &self,
         event: PlatformEvent,

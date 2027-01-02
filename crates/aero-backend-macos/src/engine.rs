@@ -1092,13 +1092,11 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         }
     }
 
-    fn register_window_now_if_alive(
+    fn classify_window_for_registration(
         &self,
         win: &mut DiscoveredMacOsWindow,
-        created: bool,
-        is_alive: &dyn Fn() -> bool,
-    ) -> bool {
-        let now = self.clock.now();
+        now: SimInstant,
+    ) -> Option<WindowCreationInfo> {
         let cg_wid = win.snapshot.cg_window_id;
         let needs_layer = win
             .snapshot
@@ -1114,21 +1112,18 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
         let policy = MacosHiddenAppPolicy::from_config_flag(
             self.automatically_unhide.load(Ordering::Acquire),
         );
-        let Ok(classification) =
-            classify_macos_window_full(&win.snapshot, win.app_is_hidden, policy)
-        else {
-            return false;
-        };
+        let classification =
+            classify_macos_window_full(&win.snapshot, win.app_is_hidden, policy).ok()?;
         if matches!(
             classification.base_decision,
             WindowDecision::Ignore | WindowDecision::Popup
         ) {
-            return false;
+            return None;
         }
 
         let handle = PlatformWindowHandle(u64::from(cg_wid));
         let process_start_time = self.driver.process_start_time_us(win.pid).unwrap_or(0);
-        let info = WindowCreationInfo {
+        Some(WindowCreationInfo {
             handle,
             pid: win.pid,
             process_start_time,
@@ -1147,11 +1142,21 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
             ),
             is_app_hidden: false,
             is_xwayland: false,
+        })
+    }
+
+    fn register_window_now_if_alive(
+        &self,
+        win: &mut DiscoveredMacOsWindow,
+        created: bool,
+        is_alive: &dyn Fn() -> bool,
+    ) -> bool {
+        let now = self.clock.now();
+        let Some(info) = self.classify_window_for_registration(win, now) else {
+            return false;
         };
-        let already_special = matches!(
-            classification.native_state,
-            MacosNativeWindowState::NativeFullscreen | MacosNativeWindowState::NativeMinimized
-        );
+        let handle = info.handle;
+        let already_special = info.is_native_fullscreen || info.is_minimized;
         let (hidden_outcome, hidden_tripped) = {
             let Ok(_emit_guard) = self.lifecycle_emit_lock.lock() else {
                 return false;
@@ -1212,7 +1217,7 @@ impl<D: MacOsSystemDriver> MacOsEngine<D> {
                 && let Ok(mut tabs) = worker.tabs.lock()
             {
                 tabs.track_window(ObservedTabWindow {
-                    cg_window_id: cg_wid,
+                    cg_window_id: win.snapshot.cg_window_id,
                     fingerprint: fp,
                     title: win.title.clone(),
                     frame: Some(win.frame),

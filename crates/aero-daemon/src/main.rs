@@ -4114,6 +4114,14 @@ mod tests {
             })
         };
 
+        #[cfg(unix)]
+        let tmp = {
+            use std::os::unix::fs::PermissionsExt;
+            tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()?
+        };
+        #[cfg(not(unix))]
         let tmp = tempfile::tempdir()?;
         let wal_path = tmp.path().join("recovery.json");
 

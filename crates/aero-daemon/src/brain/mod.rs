@@ -8615,6 +8615,19 @@ mod runtime_gaps_tests {
         read_only: bool,
         config_path: Option<PathBuf>,
     ) -> DaemonBrain {
+        let backend = Arc::new(MockPlatformBackend::new(
+            BackendCapabilities::DYNAMIC_HOTKEY_RELOAD,
+        ));
+        make_brain_with_backend(toml, monitors, read_only, config_path, backend)
+    }
+
+    fn make_brain_with_backend(
+        toml: &str,
+        monitors: Vec<MonitorInfo>,
+        read_only: bool,
+        config_path: Option<PathBuf>,
+        backend: Arc<dyn PlatformBackend>,
+    ) -> DaemonBrain {
         let parsed = parse_config_str(
             toml,
             &ParseOptions {
@@ -8627,9 +8640,6 @@ mod runtime_gaps_tests {
             "config failed: {:?}",
             parsed.errors
         );
-        let backend = Arc::new(MockPlatformBackend::new(
-            BackendCapabilities::DYNAMIC_HOTKEY_RELOAD,
-        ));
         let coord = Arc::new(PlanCoordinator::new(
             backend.clone(),
             Arc::new(FaultWalWriter::new()),
@@ -9200,132 +9210,118 @@ ctrl-alt-shift-0 = 'gaps inner +0'
         );
     }
 
+    struct RecordingSettingsBackend {
+        inner: MockPlatformBackend,
+        activations: std::sync::Mutex<Vec<(u32, Option<PlatformWindowHandle>)>>,
+    }
+
+    impl PlatformBackend for RecordingSettingsBackend {
+        fn capabilities(&self) -> BackendCapabilities {
+            self.inner.capabilities()
+        }
+        fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>) {
+            self.inner.dispatch_show_and_move(plan_id, ops);
+        }
+        fn dispatch_hide_and_focus(
+            &self,
+            plan_id: u64,
+            hides: Vec<WindowHideOp>,
+            focus: Option<FocusOp>,
+        ) {
+            self.inner.dispatch_hide_and_focus(plan_id, hides, focus);
+        }
+        fn dispatch_warp_pointer(&self, plan_id: u64, point: Point) {
+            self.inner.dispatch_warp_pointer(plan_id, point);
+        }
+        fn set_active_bindings_async(
+            &self,
+            token: CommandToken,
+            mode: &str,
+            keymap: Arc<aero_platform::CompiledKeymap>,
+        ) {
+            self.inner.set_active_bindings_async(token, mode, keymap);
+        }
+        fn request_full_refresh(&self, epoch: u64) {
+            self.inner.request_full_refresh(epoch);
+        }
+        fn close_window_async(
+            &self,
+            token: CommandToken,
+            handle: PlatformWindowHandle,
+            quit_if_last: bool,
+        ) {
+            self.inner.close_window_async(token, handle, quit_if_last);
+        }
+        fn fetch_window_titles_async(
+            &self,
+            token: CommandToken,
+            handles: Vec<PlatformWindowHandle>,
+        ) {
+            self.inner.fetch_window_titles_async(token, handles);
+        }
+        fn dump_window_debug_info_async(&self, token: CommandToken, handle: PlatformWindowHandle) {
+            self.inner.dump_window_debug_info_async(token, handle);
+        }
+        fn query_pointer_position_async(&self, token: CommandToken) {
+            self.inner.query_pointer_position_async(token);
+        }
+        fn adjust_volume_async(&self, token: CommandToken, op: aero_platform::backend::VolumeOp) {
+            self.inner.adjust_volume_async(token, op);
+        }
+        fn set_login_item_async(&self, token: CommandToken, enabled: bool) {
+            self.inner.set_login_item_async(token, enabled);
+        }
+        fn set_native_window_state_async(
+            &self,
+            token: CommandToken,
+            handle: PlatformWindowHandle,
+            op: NativeWindowStateOp,
+        ) {
+            self.inner.set_native_window_state_async(token, handle, op);
+        }
+        fn activate_settings_window(&self, pid: u32, handle: Option<PlatformWindowHandle>) {
+            if let Ok(mut guard) = self.activations.lock() {
+                guard.push((pid, handle));
+            }
+        }
+        fn restore_all_windows_blocking(
+            &self,
+            entries: &[RecoveryEntry],
+            timeout: std::time::Duration,
+        ) -> RestoreSummary {
+            self.inner.restore_all_windows_blocking(entries, timeout)
+        }
+    }
+
+    fn settings_info(handle: PlatformWindowHandle) -> WindowCreationInfo {
+        WindowCreationInfo {
+            handle,
+            pid: 4242,
+            process_start_time: 1,
+            app_id: "org.aerogrid.Settings".to_owned(),
+            app_name: "AeroGrid Settings".to_owned(),
+            title: "AeroGrid Settings".to_owned(),
+            frame: Rect::new(50, 50, 955, 706),
+            is_floating_default: false,
+            is_native_fullscreen: false,
+            is_minimized: false,
+            is_app_hidden: false,
+            is_xwayland: false,
+        }
+    }
+
     #[test]
     fn settings_window_activation_tracks_handle_and_skips_noninteractive_replay() {
-        struct RecordingSettingsBackend {
-            inner: MockPlatformBackend,
-            activations: std::sync::Mutex<Vec<(u32, Option<PlatformWindowHandle>)>>,
-        }
-
-        impl PlatformBackend for RecordingSettingsBackend {
-            fn capabilities(&self) -> BackendCapabilities {
-                self.inner.capabilities()
-            }
-            fn dispatch_show_and_move(&self, plan_id: u64, ops: Vec<WindowShowMoveOp>) {
-                self.inner.dispatch_show_and_move(plan_id, ops);
-            }
-            fn dispatch_hide_and_focus(
-                &self,
-                plan_id: u64,
-                hides: Vec<WindowHideOp>,
-                focus: Option<FocusOp>,
-            ) {
-                self.inner.dispatch_hide_and_focus(plan_id, hides, focus);
-            }
-            fn dispatch_warp_pointer(&self, plan_id: u64, point: Point) {
-                self.inner.dispatch_warp_pointer(plan_id, point);
-            }
-            fn set_active_bindings_async(
-                &self,
-                token: CommandToken,
-                mode: &str,
-                keymap: Arc<aero_platform::CompiledKeymap>,
-            ) {
-                self.inner.set_active_bindings_async(token, mode, keymap);
-            }
-            fn request_full_refresh(&self, epoch: u64) {
-                self.inner.request_full_refresh(epoch);
-            }
-            fn close_window_async(
-                &self,
-                token: CommandToken,
-                handle: PlatformWindowHandle,
-                quit_if_last: bool,
-            ) {
-                self.inner.close_window_async(token, handle, quit_if_last);
-            }
-            fn fetch_window_titles_async(
-                &self,
-                token: CommandToken,
-                handles: Vec<PlatformWindowHandle>,
-            ) {
-                self.inner.fetch_window_titles_async(token, handles);
-            }
-            fn dump_window_debug_info_async(
-                &self,
-                token: CommandToken,
-                handle: PlatformWindowHandle,
-            ) {
-                self.inner.dump_window_debug_info_async(token, handle);
-            }
-            fn query_pointer_position_async(&self, token: CommandToken) {
-                self.inner.query_pointer_position_async(token);
-            }
-            fn adjust_volume_async(
-                &self,
-                token: CommandToken,
-                op: aero_platform::backend::VolumeOp,
-            ) {
-                self.inner.adjust_volume_async(token, op);
-            }
-            fn set_login_item_async(&self, token: CommandToken, enabled: bool) {
-                self.inner.set_login_item_async(token, enabled);
-            }
-            fn set_native_window_state_async(
-                &self,
-                token: CommandToken,
-                handle: PlatformWindowHandle,
-                op: NativeWindowStateOp,
-            ) {
-                self.inner.set_native_window_state_async(token, handle, op);
-            }
-            fn activate_settings_window(&self, pid: u32, handle: Option<PlatformWindowHandle>) {
-                if let Ok(mut guard) = self.activations.lock() {
-                    guard.push((pid, handle));
-                }
-            }
-            fn restore_all_windows_blocking(
-                &self,
-                entries: &[RecoveryEntry],
-                timeout: std::time::Duration,
-            ) -> RestoreSummary {
-                self.inner.restore_all_windows_blocking(entries, timeout)
-            }
-        }
-
         let backend = Arc::new(RecordingSettingsBackend {
             inner: MockPlatformBackend::new(BackendCapabilities::DYNAMIC_HOTKEY_RELOAD),
             activations: std::sync::Mutex::new(Vec::new()),
         });
-        let parsed = parse_config_str(
+        let mut brain = make_brain_with_backend(
             "config-version = 2\n",
-            &ParseOptions {
-                active_profile: TargetProfile::LinuxKde,
-                ..ParseOptions::default()
-            },
-        );
-        let coord = Arc::new(PlanCoordinator::new(
+            vec![test_monitor("one", 0, 1200)],
+            false,
+            None,
             backend.clone(),
-            Arc::new(FaultWalWriter::new()),
-            crate::PlanCoordinatorConfig::default(),
-        ));
-        let cfg = BrainConfig {
-            profile: TargetProfile::LinuxKde,
-            config: parsed.active_config().clone(),
-            explicit_config_path: None,
-            config_path: None,
-            initial_config_hash: None,
-            monitors: vec![test_monitor("one", 0, 1200)],
-            read_only: false,
-            server_version_and_hash: "test".to_owned(),
-            sync_plan_execution: true,
-        };
-        let mut brain = DaemonBrain::new(
-            cfg,
-            backend.clone(),
-            coord,
-            SubscriberHub::new(),
-            SimInstant(0),
         );
         let (editor, _requests) = crate::desktop::Editor::capture();
         let pid_slot = editor.pid_slot();
@@ -9359,20 +9355,6 @@ ctrl-alt-shift-0 = 'gaps inner +0'
 
         // Non-interactive WindowDiscovered records the handle but does NOT activate.
         pid_slot.store(4242, Ordering::Release);
-        let settings_info = |handle: PlatformWindowHandle| WindowCreationInfo {
-            handle,
-            pid: 4242,
-            process_start_time: 1,
-            app_id: "org.aerogrid.Settings".to_owned(),
-            app_name: "AeroGrid Settings".to_owned(),
-            title: "AeroGrid Settings".to_owned(),
-            frame: Rect::new(50, 50, 955, 706),
-            is_floating_default: false,
-            is_native_fullscreen: false,
-            is_minimized: false,
-            is_app_hidden: false,
-            is_xwayland: false,
-        };
         let h1 = PlatformWindowHandle(9001);
         brain.push_platform_event(PlatformEvent::WindowDiscovered {
             info: Box::new(settings_info(h1)),
@@ -9435,6 +9417,6 @@ ctrl-alt-shift-0 = 'gaps inner +0'
         });
         brain.drain_all(SimInstant(9));
         assert_eq!(brain.settings_window_handle, None);
-        assert!(take_calls().is_empty());
+        assert_eq!(take_calls(), []);
     }
 }

@@ -237,6 +237,8 @@ mod linux_icons {
     }
 
     pub(super) fn resolve_icon_in_dirs(app_id: &str, data_dirs: &[PathBuf]) -> Option<Vec<u8>> {
+        const SIZES: &[&str] = &["64x64", "128x128", "48x48", "256x256", "32x32"];
+
         if !valid_app_id(app_id) {
             return None;
         }
@@ -278,12 +280,8 @@ mod linux_icons {
         if !valid_app_id(&icon) {
             return None;
         }
-        let file_name = if icon.ends_with(".png") {
-            icon
-        } else {
-            format!("{icon}.png")
-        };
-        const SIZES: &[&str] = &["64x64", "128x128", "48x48", "256x256", "32x32"];
+        let icon_stem = icon.strip_suffix(".png").unwrap_or(&icon);
+        let file_name = format!("{icon_stem}.png");
         for dir in data_dirs {
             for sz in SIZES {
                 let path = dir
@@ -306,149 +304,6 @@ mod linux_icons {
     #[cfg(target_os = "linux")]
     pub(super) fn resolve_linux_app_icon(app_id: &str) -> Option<Vec<u8>> {
         resolve_icon_in_dirs(app_id, &xdg_data_dirs())
-    }
-}
-
-#[cfg(test)]
-mod icon_tests {
-    use super::linux_icons::{
-        parse_desktop_icon, resolve_icon_in_dirs, valid_app_id, xdg_data_dirs_from,
-    };
-    use super::{MAX_APP_ICON_PNG_SIDE, validate_png_dimensions};
-    use std::ffi::OsString;
-    use std::fs;
-    use std::path::PathBuf;
-
-    fn minimal_png_header(w: u32, h: u32) -> Vec<u8> {
-        let mut out = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
-        out.extend_from_slice(&13u32.to_be_bytes());
-        out.extend_from_slice(b"IHDR");
-        out.extend_from_slice(&w.to_be_bytes());
-        out.extend_from_slice(&h.to_be_bytes());
-        out
-    }
-
-    #[test]
-    fn png_dimension_guard_rejects_bombs_and_corrupt_headers() {
-        assert_eq!(
-            validate_png_dimensions(&minimal_png_header(64, 64), 1024),
-            Some((64, 64))
-        );
-        assert_eq!(
-            validate_png_dimensions(&minimal_png_header(0, 64), 1024),
-            None
-        );
-        assert_eq!(
-            validate_png_dimensions(&minimal_png_header(MAX_APP_ICON_PNG_SIDE + 1, 64), 1024),
-            None
-        );
-        assert_eq!(validate_png_dimensions(b"not a png", 1024), None);
-    }
-
-    #[test]
-    fn desktop_parser_scopes_to_desktop_entry_and_handles_bom_and_spaces() {
-        let doc = "\u{feff}[Desktop Action New]\r\nIcon=wrong\r\n\r\n[Desktop Entry]\r\nIcon[en]=localized\r\nIcon = com.example.App \r\n[Desktop Action Other]\r\nIcon=after\r\n";
-        assert_eq!(parse_desktop_icon(doc).as_deref(), Some("com.example.App"));
-        assert!(!valid_app_id("../etc/passwd"));
-        assert!(!valid_app_id("foo/bar"));
-    }
-
-    #[test]
-    fn xdg_data_dirs_falls_back_when_empty_or_relative_only() {
-        for raw in [
-            None,
-            Some(OsString::from("")),
-            Some(OsString::from("relative/path")),
-        ] {
-            let dirs = xdg_data_dirs_from(None, Some(OsString::from("/home/u")), raw);
-            assert!(dirs.contains(&PathBuf::from("/usr/local/share")));
-            assert!(dirs.contains(&PathBuf::from("/usr/share")));
-        }
-    }
-
-    #[test]
-    fn xdg_icon_resolver_covers_hicolor_pixmaps_absolute_lowercase_and_rejects_bad_inputs() {
-        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-        let apps = dir.path().join("applications");
-        let icons = dir.path().join("icons/hicolor/64x64/apps");
-        let pixmaps = dir.path().join("pixmaps");
-        fs::create_dir_all(&apps).unwrap_or_else(|e| panic!("mkdir apps: {e}"));
-        fs::create_dir_all(&icons).unwrap_or_else(|e| panic!("mkdir icons: {e}"));
-        fs::create_dir_all(&pixmaps).unwrap_or_else(|e| panic!("mkdir pixmaps: {e}"));
-
-        // 1. Standard hicolor PNG + traversal rejection.
-        fs::write(
-            apps.join("com.example.Demo.desktop"),
-            "[Desktop Entry]\nName=Demo\nIcon=demo-icon\n",
-        )
-        .unwrap_or_else(|e| panic!("write desktop: {e}"));
-        let png = minimal_png_header(64, 64);
-        fs::write(icons.join("demo-icon.png"), &png).unwrap_or_else(|e| panic!("write png: {e}"));
-        assert_eq!(
-            resolve_icon_in_dirs("com.example.Demo", &[dir.path().to_path_buf()]),
-            Some(png.clone())
-        );
-        assert_eq!(
-            resolve_icon_in_dirs("../escape", &[dir.path().to_path_buf()]),
-            None
-        );
-
-        // 2. Lowercase .desktop fallback + pixmaps fallback.
-        fs::write(
-            apps.join("myterm.desktop"),
-            "[Desktop Entry]\nIcon=myterm-pix\n",
-        )
-        .unwrap_or_else(|e| panic!("write lowercase desktop: {e}"));
-        fs::write(pixmaps.join("myterm-pix.png"), &png)
-            .unwrap_or_else(|e| panic!("write pixmap: {e}"));
-        assert_eq!(
-            resolve_icon_in_dirs("MyTerm", &[dir.path().to_path_buf()]),
-            Some(png.clone())
-        );
-
-        // 3. Absolute PNG path succeeds; absolute path with `..` or non-PNG is rejected.
-        let abs_png = dir.path().join("custom.png");
-        let abs_svg = dir.path().join("custom.svg");
-        fs::write(&abs_png, &png).unwrap_or_else(|e| panic!("write abs png: {e}"));
-        fs::write(&abs_svg, b"<svg/>").unwrap_or_else(|e| panic!("write abs svg: {e}"));
-        fs::write(
-            apps.join("abs-ok.desktop"),
-            format!("[Desktop Entry]\nIcon={}\n", abs_png.display()),
-        )
-        .unwrap_or_else(|e| panic!("write abs-ok: {e}"));
-        fs::write(
-            apps.join("abs-svg.desktop"),
-            format!("[Desktop Entry]\nIcon={}\n", abs_svg.display()),
-        )
-        .unwrap_or_else(|e| panic!("write abs-svg: {e}"));
-        fs::write(
-            apps.join("abs-dotdot.desktop"),
-            format!("[Desktop Entry]\nIcon={}/../custom.png\n", apps.display()),
-        )
-        .unwrap_or_else(|e| panic!("write abs-dotdot: {e}"));
-        assert_eq!(
-            resolve_icon_in_dirs("abs-ok", &[dir.path().to_path_buf()]),
-            Some(png)
-        );
-        assert_eq!(
-            resolve_icon_in_dirs("abs-svg", &[dir.path().to_path_buf()]),
-            None
-        );
-        assert_eq!(
-            resolve_icon_in_dirs("abs-dotdot", &[dir.path().to_path_buf()]),
-            None
-        );
-
-        // 4. Oversized .desktop file (> 64 KiB) is rejected.
-        let huge = format!(
-            "[Desktop Entry]\nIcon=demo-icon\n# {}\n",
-            "a".repeat(70 * 1024)
-        );
-        fs::write(apps.join("huge.desktop"), huge).unwrap_or_else(|e| panic!("write huge: {e}"));
-        assert_eq!(
-            resolve_icon_in_dirs("huge", &[dir.path().to_path_buf()]),
-            None
-        );
     }
 }
 
@@ -723,5 +578,171 @@ fn session(
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::linux_icons::{
+        parse_desktop_icon, resolve_icon_in_dirs, valid_app_id, xdg_data_dirs_from,
+    };
+    use super::{MAX_APP_ICON_PNG_SIDE, validate_png_dimensions};
+    use std::ffi::OsString;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn minimal_png_header(w: u32, h: u32) -> Vec<u8> {
+        let mut out = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&h.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn png_dimension_guard_rejects_bombs_and_corrupt_headers() {
+        assert_eq!(
+            validate_png_dimensions(&minimal_png_header(64, 64), 1024),
+            Some((64, 64))
+        );
+        assert_eq!(
+            validate_png_dimensions(&minimal_png_header(0, 64), 1024),
+            None
+        );
+        assert_eq!(
+            validate_png_dimensions(&minimal_png_header(MAX_APP_ICON_PNG_SIDE + 1, 64), 1024),
+            None
+        );
+        assert_eq!(validate_png_dimensions(b"not a png", 1024), None);
+    }
+
+    #[test]
+    fn desktop_parser_scopes_to_desktop_entry_and_handles_bom_and_spaces() {
+        let doc = "\u{feff}[Desktop Action New]\r\nIcon=wrong\r\n\r\n[Desktop Entry]\r\nIcon[en]=localized\r\nIcon = com.example.App \r\n[Desktop Action Other]\r\nIcon=after\r\n";
+        assert_eq!(parse_desktop_icon(doc).as_deref(), Some("com.example.App"));
+        assert!(!valid_app_id("../etc/passwd"));
+        assert!(!valid_app_id("foo/bar"));
+    }
+
+    #[test]
+    fn xdg_data_dirs_falls_back_when_empty_or_relative_only() {
+        for raw in [
+            None,
+            Some(OsString::from("")),
+            Some(OsString::from("relative/path")),
+        ] {
+            let dirs = xdg_data_dirs_from(None, Some(OsString::from("/home/u")), raw);
+            assert!(dirs.contains(&PathBuf::from("/usr/local/share")));
+            assert!(dirs.contains(&PathBuf::from("/usr/share")));
+        }
+    }
+
+    #[test]
+    fn named_icons_only_strip_a_literal_lowercase_png_suffix() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let apps = dir.path().join("applications");
+        let pixmaps = dir.path().join("pixmaps");
+        fs::create_dir_all(&apps).unwrap_or_else(|e| panic!("mkdir apps: {e}"));
+        fs::create_dir_all(&pixmaps).unwrap_or_else(|e| panic!("mkdir pixmaps: {e}"));
+        let png = minimal_png_header(64, 64);
+        for (icon, file) in [("a.png", "a.png"), ("b.PNG", "b.PNG.png"), (".png", ".png")] {
+            fs::write(
+                apps.join("demo.desktop"),
+                format!("[Desktop Entry]\nIcon={icon}\n"),
+            )
+            .unwrap_or_else(|e| panic!("write desktop: {e}"));
+            fs::write(pixmaps.join(file), &png).unwrap_or_else(|e| panic!("write png: {e}"));
+            assert_eq!(
+                resolve_icon_in_dirs("demo", &[dir.path().to_path_buf()]),
+                Some(png.clone()),
+                "{icon}"
+            );
+        }
+    }
+
+    #[test]
+    fn xdg_icon_resolver_covers_hicolor_pixmaps_absolute_lowercase_and_rejects_bad_inputs() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let apps = dir.path().join("applications");
+        let icons = dir.path().join("icons/hicolor/64x64/apps");
+        let pixmaps = dir.path().join("pixmaps");
+        fs::create_dir_all(&apps).unwrap_or_else(|e| panic!("mkdir apps: {e}"));
+        fs::create_dir_all(&icons).unwrap_or_else(|e| panic!("mkdir icons: {e}"));
+        fs::create_dir_all(&pixmaps).unwrap_or_else(|e| panic!("mkdir pixmaps: {e}"));
+
+        // 1. Standard hicolor PNG + traversal rejection.
+        fs::write(
+            apps.join("com.example.Demo.desktop"),
+            "[Desktop Entry]\nName=Demo\nIcon=demo-icon\n",
+        )
+        .unwrap_or_else(|e| panic!("write desktop: {e}"));
+        let png = minimal_png_header(64, 64);
+        fs::write(icons.join("demo-icon.png"), &png).unwrap_or_else(|e| panic!("write png: {e}"));
+        assert_eq!(
+            resolve_icon_in_dirs("com.example.Demo", &[dir.path().to_path_buf()]),
+            Some(png.clone())
+        );
+        assert_eq!(
+            resolve_icon_in_dirs("../escape", &[dir.path().to_path_buf()]),
+            None
+        );
+
+        // 2. Lowercase .desktop fallback + pixmaps fallback.
+        fs::write(
+            apps.join("myterm.desktop"),
+            "[Desktop Entry]\nIcon=myterm-pix\n",
+        )
+        .unwrap_or_else(|e| panic!("write lowercase desktop: {e}"));
+        fs::write(pixmaps.join("myterm-pix.png"), &png)
+            .unwrap_or_else(|e| panic!("write pixmap: {e}"));
+        assert_eq!(
+            resolve_icon_in_dirs("MyTerm", &[dir.path().to_path_buf()]),
+            Some(png.clone())
+        );
+
+        // 3. Absolute PNG path succeeds; absolute path with `..` or non-PNG is rejected.
+        let abs_png = dir.path().join("custom.png");
+        let abs_svg = dir.path().join("custom.svg");
+        fs::write(&abs_png, &png).unwrap_or_else(|e| panic!("write abs png: {e}"));
+        fs::write(&abs_svg, b"<svg/>").unwrap_or_else(|e| panic!("write abs svg: {e}"));
+        fs::write(
+            apps.join("abs-ok.desktop"),
+            format!("[Desktop Entry]\nIcon={}\n", abs_png.display()),
+        )
+        .unwrap_or_else(|e| panic!("write abs-ok: {e}"));
+        fs::write(
+            apps.join("abs-svg.desktop"),
+            format!("[Desktop Entry]\nIcon={}\n", abs_svg.display()),
+        )
+        .unwrap_or_else(|e| panic!("write abs-svg: {e}"));
+        fs::write(
+            apps.join("abs-dotdot.desktop"),
+            format!("[Desktop Entry]\nIcon={}/../custom.png\n", apps.display()),
+        )
+        .unwrap_or_else(|e| panic!("write abs-dotdot: {e}"));
+        assert_eq!(
+            resolve_icon_in_dirs("abs-ok", &[dir.path().to_path_buf()]),
+            Some(png)
+        );
+        assert_eq!(
+            resolve_icon_in_dirs("abs-svg", &[dir.path().to_path_buf()]),
+            None
+        );
+        assert_eq!(
+            resolve_icon_in_dirs("abs-dotdot", &[dir.path().to_path_buf()]),
+            None
+        );
+
+        // 4. Oversized .desktop file (> 64 KiB) is rejected.
+        let huge = format!(
+            "[Desktop Entry]\nIcon=demo-icon\n# {}\n",
+            "a".repeat(70 * 1024)
+        );
+        fs::write(apps.join("huge.desktop"), huge).unwrap_or_else(|e| panic!("write huge: {e}"));
+        assert_eq!(
+            resolve_icon_in_dirs("huge", &[dir.path().to_path_buf()]),
+            None
+        );
     }
 }
