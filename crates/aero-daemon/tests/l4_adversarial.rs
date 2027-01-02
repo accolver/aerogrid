@@ -16085,6 +16085,37 @@ fn wayland_submit_and_drain(
 }
 
 #[test]
+fn kde_extension_default_yields_to_explicit_tiling() {
+    let id = "com.brave.Browser.flextop.brave-nngceckbapebfimnlniiiahkandclblb-Default";
+    for tile in [false, true] {
+        let config = if tile {
+            format!(
+                "config-version = 2\n[[on-window-detected]]\nif.app-id = '{id}'\nrun = 'layout tiling'\n"
+            )
+        } else {
+            String::from("config-version = 2\n")
+        };
+        let mut h = L4Harness::new(&config, TargetProfile::LinuxKde, false);
+        let mut info = test_window(1, 101, "Bitwarden");
+        info.app_id = id.to_owned();
+        info.is_floating_default = true;
+        let at = h.clock.advance_ms(1);
+        h.brain
+            .push_platform_event(PlatformEvent::WindowCreated { info, at });
+        h.brain.drain_all(at);
+        let world = h.brain.world();
+        let Some(key) = world.window_by_handle(PlatformWindowHandle(1)) else {
+            panic!("extension window was not managed");
+        };
+        assert!(matches!(
+            (tile, world.windows()[key].placement()),
+            (true, aero_core::WindowPlacement::Tiling { .. })
+                | (false, aero_core::WindowPlacement::Floating { .. })
+        ));
+    }
+}
+
+#[test]
 fn l4_wayland_minimized_fullscreen_float_restores_base_placement() {
     use aero_core::{RestorePlacement, WindowPlacement};
     let mut h = L4Harness::new("config-version = 2", TargetProfile::LinuxGnome, false);

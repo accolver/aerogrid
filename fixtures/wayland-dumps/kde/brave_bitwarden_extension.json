@@ -1,0 +1,16 @@
+{
+  "snapshot": {
+    "compositor": "kde_kwin",
+    "app_id": "com.brave.Browser.flextop.brave-nngceckbapebfimnlniiiahkandclblb-Default",
+    "title": "Bitwarden",
+    "window_type": "normal",
+    "is_normal_window": true,
+    "is_browser_extension": true,
+    "size_bounds": {"min_width": 150, "max_width": 2147483647, "max_height": 2147483647},
+    "frame_width": 1720,
+    "frame_height": 1394
+  },
+  "expected_base_decision": "Float",
+  "expected_effective_decision": "Float",
+  "expected_canonical_app_id": "com.brave.Browser.flextop.brave-nngceckbapebfimnlniiiahkandclblb-Default"
+}

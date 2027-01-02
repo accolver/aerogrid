@@ -108,6 +108,7 @@ pub fn classify_gnome_wire_window(w: &GnomeWindowWire) -> Option<WindowCreationI
         is_transient: w.is_transient,
         is_modal: w.window_type == "modal_dialog",
         is_attached_dialog: w.is_attached_dialog,
+        is_browser_extension: false,
         is_special_window: false,
         is_popup_window: false,
         is_normal_window: w.window_type == "normal" || w.window_type.is_empty(),
@@ -168,6 +169,14 @@ pub fn classify_kde_wire_window(
     handle: PlatformWindowHandle,
     w: &KWinWindowWire,
 ) -> Option<WindowCreationInfo> {
+    classify_kde_with_extensions(handle, w, &std::collections::BTreeSet::new())
+}
+
+pub(crate) fn classify_kde_with_extensions(
+    handle: PlatformWindowHandle,
+    w: &KWinWindowWire,
+    extensions: &std::collections::BTreeSet<String>,
+) -> Option<WindowCreationInfo> {
     if w.internal_window {
         return None;
     }
@@ -209,6 +218,9 @@ pub fn classify_kde_wire_window(
         is_transient: w.transient,
         is_modal: false,
         is_attached_dialog: false,
+        is_browser_extension: extensions.contains(
+            &aero_classify::wayland::canonicalize_wayland_app_id(raw_app_id),
+        ),
         is_special_window: w.special_window,
         is_popup_window: w.popup_window,
         is_normal_window: w.normal_window,
@@ -447,11 +459,8 @@ mod tests {
         assert_eq!(bij.handle_for("{1111}"), None);
     }
 
-    #[test]
-    fn kde_classifier_drops_internal_overlay_window() {
-        let mut bij = KWinHandleBijection::new();
-        let h = bij.get_or_alloc("{modal}");
-        let w = KWinWindowWire {
+    fn kde_window() -> KWinWindowWire {
+        KWinWindowWire {
             internal_id: "{modal}".to_owned(),
             pid: 100,
             resource_class: "kwin".to_owned(),
@@ -486,7 +495,77 @@ mod tests {
             max_width: None,
             max_height: None,
             frame: Rect::new(0, 0, 1, 1),
-        };
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kde_installed_extensions_float_but_browser_and_pwa_tile() {
+        let home = tempfile::tempdir().expect("home");
+        let config = home.path().join(".config");
+        let id = "nngceckbapebfimnlniiiahkandclblb";
+        let browsers = [
+            ("brave", "BraveSoftware/Brave-Browser", "com.brave.Browser"),
+            ("chrome", "google-chrome", "com.google.Chrome"),
+            ("chromium", "chromium", "org.chromium.Chromium"),
+            ("msedge", "microsoft-edge", "com.microsoft.Edge"),
+        ];
+        for (_, dir, package) in browsers {
+            let flat = home.path().join(format!(".var/app/{package}/config"));
+            for (root, profile) in [(&config, "Default"), (&flat, "Profile 1")] {
+                std::fs::create_dir_all(root.join(dir).join(profile).join("Extensions").join(id))
+                    .expect("extension");
+            }
+        }
+        let index = crate::kde::extensions::scan(home.path(), &config);
+        let mut w = kde_window();
+        w.internal_window = false;
+        w.frame = Rect::new(0, 0, 500, 600);
+        let classify =
+            |w: &KWinWindowWire| classify_kde_with_extensions(PlatformWindowHandle(1), w, &index);
+        for (browser, _, package) in browsers {
+            for (app, floating) in [
+                (format!("{browser}-{id}-Default"), true),
+                (
+                    format!("{package}.flextop.{browser}-{id}-Profile_1.desktop"),
+                    true,
+                ),
+                (format!("{package}.flextop.{browser}-{id}-Default"), false),
+                (format!("{browser}-{id}-Profile_1"), false),
+                (
+                    format!("{browser}-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-Default"),
+                    false,
+                ),
+                (package.to_owned(), false),
+            ] {
+                w.desktop_file_name.clone_from(&app);
+                assert_eq!(
+                    classify(&w).expect("managed").is_floating_default,
+                    floating,
+                    "{app}"
+                );
+            }
+        }
+        w.desktop_file_name = format!("org.chromium.Chromium.flextop.chrome-{id}-Profile_1");
+        assert!(
+            classify(&w)
+                .expect("Chromium chrome prefix")
+                .is_floating_default
+        );
+        w.desktop_file_name.clear();
+        w.resource_class = format!("brave-{id}-Default");
+        w.full_screen = true;
+        let info = classify(&w).expect("fullscreen");
+        assert!(info.is_native_fullscreen && info.is_floating_default);
+        w.popup_window = true;
+        assert!(classify(&w).is_none());
+    }
+
+    #[test]
+    fn kde_classifier_drops_internal_overlay_window() {
+        let mut bij = KWinHandleBijection::new();
+        let h = bij.get_or_alloc("{modal}");
+        let w = kde_window();
         assert!(classify_kde_wire_window(h, &w).is_none());
 
         // Inactive KDE Activity MUST be ignored when `current_activity` is plumbed (`R2-H4`, `R1-H3`)!

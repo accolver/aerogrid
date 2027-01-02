@@ -50,10 +50,11 @@ use crate::protocol::{
 };
 use crate::reconciler::{
     ASYNC_CONFIGURE_SETTLE_US, AsyncConfigureTracker, BridgeReconnectCache, KWinHandleBijection,
-    classify_kde_wire_window,
+    classify_kde_with_extensions,
 };
 use crate::sni_tray::{SNI_WATCHER_BUS_NAME, SniTrayHandle};
 
+pub(crate) mod extensions;
 pub(crate) mod service;
 #[doc(hidden)]
 pub use service::KdeServiceWitness;
@@ -152,6 +153,7 @@ struct PendingRestore {
 
 #[derive(Default)]
 struct KWinBridgeState {
+    extensions: BTreeSet<String>,
     wal_trace: Option<Arc<KwinWalTrace>>,
     bindings_closed: bool,
     witness: Option<Arc<KdeServiceWitness>>,
@@ -548,7 +550,7 @@ impl KWinBridgeIface {
                                 return None;
                             }
                             let handle = g.handles.get_or_alloc(&w.internal_id);
-                            let info = classify_kde_wire_window(handle, w)?;
+                            let info = classify_kde_with_extensions(handle, w, &g.extensions)?;
                             if info.is_xwayland {
                                 g.xwayland_handles.insert(handle);
                             }
@@ -987,7 +989,9 @@ impl KdeBackend {
 
         let configure_notify = Arc::new(Notify::new());
         let publication = Arc::new(AsyncMutex::new(()));
+        let extensions = extensions::discover().await;
         let state = Arc::new(Mutex::new(KWinBridgeState {
+            extensions,
             wal_trace: cfg.wal_trace.clone(),
             bindings_closed: false,
             witness: witness.clone(),
@@ -1900,7 +1904,7 @@ fn reduce_kwin_event(
                         return None;
                     }
                     let h = g.handles.get_or_alloc(&w.internal_id);
-                    let info = classify_kde_wire_window(h, w)?;
+                    let info = classify_kde_with_extensions(h, w, &g.extensions)?;
                     if info.is_xwayland {
                         g.xwayland_handles.insert(h);
                     }
@@ -1941,7 +1945,7 @@ fn reduce_kwin_event(
         KWinBridgeEvent::WindowCreated { window } => {
             if !window.internal_window {
                 let h = g.handles.get_or_alloc(&window.internal_id);
-                if let Some(info) = classify_kde_wire_window(h, &window) {
+                if let Some(info) = classify_kde_with_extensions(h, &window, &g.extensions) {
                     if info.is_xwayland {
                         g.xwayland_handles.insert(h);
                     }

@@ -166,6 +166,8 @@ preserving their derived `persistent-workspaces`.
 | Toggle floating / tiling | `Alt + Shift + ;` then `F` |
 | Reload config | `Alt + Shift + ;` then `Esc` |
 
+On KDE Wayland, AeroGrid floats extension windows it recognizes in standard Brave, Chrome, Chromium and Edge profiles. It checks installed extension directory names at startup, not extension contents. Restart the daemon after installing an extension. To tile an extension instead, use `run = 'layout tiling'` in a matching `[[on-window-detected]]` rule.
+
 On KDE Wayland, hold a resize or gap shortcut to keep adjusting it at KDE’s keyboard repeat rate. Release to stop. Only relative adjustments repeat, so `gaps outer +5` repeats but `gaps outer 10` runs once.
 
 Customize any shortcut, gap, or per-app rule in `~/.aerogrid.toml` (see the [full default config](./crates/aero-config/default-config.toml)).

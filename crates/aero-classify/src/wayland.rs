@@ -152,6 +152,9 @@ pub struct WaylandWindowSnapshot {
     /// GNOME `Meta.Window.is_attached_dialog()` (GTK4/Libadwaita modal sheet welded to parent).
     #[serde(default)]
     pub is_attached_dialog: bool,
+    /// The KDE backend confirmed the app ID against this browser profile's extensions.
+    #[serde(default)]
+    pub is_browser_extension: bool,
     /// `KWin` `window.specialWindow`.
     #[serde(default)]
     pub is_special_window: bool,
@@ -210,6 +213,7 @@ impl Default for WaylandWindowSnapshot {
             is_transient: false,
             is_modal: false,
             is_attached_dialog: false,
+            is_browser_extension: false,
             is_special_window: false,
             is_popup_window: false,
             is_normal_window: true,
@@ -335,6 +339,7 @@ pub fn classify_wayland_window_full(
 
     // Stage 2: Default-floating heuristics (dialogs, attached sheets, transients, fixed-size, PiP).
     let base_decision = if snapshot.is_attached_dialog
+        || (snapshot.compositor == WaylandCompositor::KdeKwin && snapshot.is_browser_extension)
         || snapshot.is_modal
         || snapshot.is_transient
         || snapshot.window_type.is_floating_type()
